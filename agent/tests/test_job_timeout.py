@@ -40,6 +40,10 @@ class TestResolveJobTimeout(unittest.TestCase):
     def test_accepts_the_upper_bound(self):
         self.assertEqual(resolve_job_timeout(MAX_TIMEOUT, None, None), MAX_TIMEOUT)
 
+    def test_accepts_47_hours(self):
+        # Restores of databases with hundreds of GB run for more than a day
+        self.assertEqual(resolve_job_timeout(47 * 3600, None, None), 47 * 3600)
+
     def test_callable_candidate_is_evaluated_only_when_reached(self):
         calls = []
 
