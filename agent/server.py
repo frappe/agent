@@ -5,6 +5,7 @@ import ipaddress
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -66,8 +67,8 @@ def nginx_has_http2_fix() -> bool:
         output = subprocess.run(["/usr/sbin/nginx", "-v"], capture_output=True, text=True).stderr
     except FileNotFoundError:
         return False
-    version = output.partition("nginx/")[2].split()[0] if "nginx/" in output else ""
-    return tuple(int(part) for part in version.split(".") if part.isdigit()) >= (1, 31, 9)
+    match = re.search(r"nginx/(\d+)\.(\d+)\.(\d+)", output)
+    return bool(match) and tuple(map(int, match.groups())) >= (1, 31, 9)
 
 
 class Server(Base):
