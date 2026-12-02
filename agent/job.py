@@ -44,7 +44,9 @@ if os.environ.get("SENTRY_DSN"):
 logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT = 4 * 3600
-MAX_TIMEOUT = 24 * 3600
+# Press is the real limit: its fail_old_jobs marks a job that is still running after
+# STUCK_JOB_DAYS (2 days) as failed. Stay under it, and change both together.
+MAX_TIMEOUT = 47 * 3600
 
 agent_database = SqliteDatabase(
     "jobs.sqlite3",
