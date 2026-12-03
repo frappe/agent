@@ -21,7 +21,9 @@ def execute():
     if os.path.exists(os.path.join(server.nginx_directory, "proxy.conf")):
         Proxy()._generate_proxy_config()
 
-    for bench in server.benches.values():
+    # Proxy and database servers have no benches directory.
+    benches = server.benches.values() if os.path.exists(server.benches_directory) else []
+    for bench in benches:
         with FileLock(os.path.join(bench.directory, "nginx.config.lock")):
             bench.generate_nginx_config(ignore_missing_site_configs=True)
 
