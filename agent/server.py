@@ -5,6 +5,7 @@ import ipaddress
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -57,6 +58,19 @@ def validate_ip_sources(ip_accept: list[str], ip_drop: list[str], proxy_ip: str 
             raise AgentException({"error": f"{source!r} is not a valid IP address or CIDR."})
 
 
+def nginx_has_http2_fix() -> bool:
+    """HTTP/2 is on from nginx 1.31.9. Older versions keep it off, as #685 did.
+
+    Not cached: the agent keeps running when nginx is upgraded under it.
+    """
+    try:
+        output = subprocess.run(["/usr/sbin/nginx", "-v"], capture_output=True, text=True).stderr
+    except FileNotFoundError:
+        return False
+    match = re.search(r"nginx/(\d+)\.(\d+)\.(\d+)", output)
+    return bool(match) and tuple(map(int, match.groups())) >= (1, 31, 9)
+
+
 class Server(Base):
     def __init__(self, directory=None):
         super().__init__()
@@ -89,8 +103,8 @@ class Server(Base):
     def docker_login(self, registry):
         url = shlex.quote(registry["url"])
         username = shlex.quote(registry["username"])
-        password = shlex.quote(registry["password"])
-        return self.execute(f"docker login -u {username} -p {password} {url}")
+        # The password goes through stdin, so it is not in the process list or the job data
+        return self.execute(f"docker login -u {username} --password-stdin {url}", input=registry["password"])
 
     def docker_inspect_manifest(self, image_tag: str):
         try:
@@ -209,10 +223,14 @@ class Server(Base):
     def get_reclaimable_size(self) -> dict[str, dict[str, float] | float]:
         """Checks archived (bench and site) and unused docker artefacts size"""
         archived_sites_directory = os.path.join(self.benches_directory, "*", "sites", "archived")
-        archived_folder_size = self.execute(
-            "du -sB1 /home/frappe/archived/ --exclude assets | awk '{print $1}'"
-        ).get("output")
-        archived_folder_size = float(archived_folder_size)
+        archived_folder_size = 0.0
+        # The directory is made on the first bench archive, so a new server has none
+        if os.path.exists(self.archived_directory):
+            archived_folder_size = float(
+                self.execute(f"du -sB1 {self.archived_directory} --exclude assets | awk '{{print $1}}'").get(
+                    "output"
+                )
+            )
 
         try:
             site_archived_folder_size = (
@@ -294,8 +312,7 @@ class Server(Base):
 
                 content = content.replace("127.0.0.1", "0.0.0.0")
 
-                with open(path, "w") as f:
-                    f.write(content)
+                self.write_file_with_backup(path, content)
 
     def _check_site_on_bench(self, bench_name: str):
         """Check if sites are present on the benches"""
@@ -749,12 +766,16 @@ class Server(Base):
             shutil.move(destination, archived_site_path)
         shutil.move(site.directory, target.sites_directory)
 
-    def execute(self, command, directory=None, skip_output_log=False, non_zero_throw=True):
+    def execute(
+        self, command, directory=None, skip_output_log=False, non_zero_throw=True, input=None, env=None
+    ):
         return super().execute(
             command,
             directory=directory,
             skip_output_log=skip_output_log,
             non_zero_throw=non_zero_throw,
+            input=input,
+            env=env,
         )
 
     @job("Pull Docker Images", priority="high")
@@ -1314,6 +1335,7 @@ class Server(Base):
             options = {}
         options.update({"loader": PackageLoader("agent", "templates")})
         environment = Environment(**options)
+        environment.globals["nginx_http2"] = nginx_has_http2_fix()
         template = environment.get_template(template)
 
         with open(outfile, "w") as f:

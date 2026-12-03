@@ -4,7 +4,10 @@ import datetime
 import json
 import logging
 import os
+import subprocess
+import time
 import traceback
+from contextlib import suppress
 from typing import TYPE_CHECKING
 
 import wrapt
@@ -24,6 +27,7 @@ from rq.command import send_stop_job_command
 from rq.job import Job as RQJob
 
 from agent.callbacks import callback
+from agent.redact import redact_call_arguments
 
 if TYPE_CHECKING:
     from agent.base import Base
@@ -40,7 +44,9 @@ if os.environ.get("SENTRY_DSN"):
 logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT = 4 * 3600
-MAX_TIMEOUT = 24 * 3600
+# Press is the real limit: its fail_old_jobs marks a job that is still running after
+# STUCK_JOB_DAYS (2 days) as failed. Stay under it, and change both together.
+MAX_TIMEOUT = 47 * 3600
 
 agent_database = SqliteDatabase(
     "jobs.sqlite3",
@@ -126,6 +132,8 @@ class Job(Action):
         self.model.name = name
         self.model.status = "Pending"
         self.model.enqueue = datetime.datetime.now()
+        # Press reads this data while the job runs, so it must not carry a password
+        args, kwargs = redact_call_arguments(function, args, kwargs)
         self.model.data = json.dumps(
             {
                 "function": function.__func__.__name__,
@@ -146,6 +154,13 @@ class Job(Action):
     @save
     def stop(self):
         send_stop_job_command(self.redis, self.job.get_id())
+        # The worker kills the horse a moment later. Kill the container processes after that,
+        # or the job's finally blocks start new commands that live on.
+        for _ in range(15):
+            if self.job.get_status(refresh=True) != "started":
+                break
+            time.sleep(0.2)
+        kill_container_processes(self.model.id)
         self.job.refresh()
         self.model.data = json.dumps(self.job.to_dict(), default=str)
         self.model.status = "Failure"
@@ -156,6 +171,42 @@ class Job(Action):
             self.stop()
         else:
             self.cancel()
+
+
+JOB_ID_VARIABLE = "AGENT_JOB_ID"
+
+
+def job_containers_key(job_id) -> str:
+    return f"agent:job:{job_id}:containers"
+
+
+def record_job_container(job_id, container: str):
+    key = job_containers_key(job_id)
+    redis = connection()
+    redis.sadd(key, container)
+    redis.expire(key, MAX_TIMEOUT + 3600)
+
+
+def kill_container_processes(job_id):
+    """Kill what the job still runs inside bench containers.
+
+    Stopping a job kills the work horse and its `docker exec` clients, but Docker
+    does not kill an exec'd process when its client dies. So a stopped migrate
+    keeps running in the container. docker_execute puts the job id in the
+    environment of each command, and every child process inherits it.
+    """
+    # -z -x: match one whole NUL-separated variable, so job 12 does not match job 123
+    find = f"grep -lsxz {JOB_ID_VARIABLE}={job_id} /proc/[0-9]*/environ | cut -d/ -f3"
+    # Repeat until nothing matches: a process can fork between the grep and the kill
+    script = f'for _ in 1 2 3 4 5; do p=$({find}); [ -z "$p" ] && break; kill -9 $p; done'
+    for container in connection().smembers(job_containers_key(job_id)):
+        with suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                # Reading another user's environ needs CAP_SYS_PTRACE, which only --privileged gives
+                ["docker", "exec", "--privileged", "-u", "root", container.decode(), "sh", "-c", script],
+                capture_output=True,
+                timeout=10,
+            )
 
 
 def step(name):

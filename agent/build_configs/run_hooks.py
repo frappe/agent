@@ -11,7 +11,6 @@ import importlib.util
 
 import frappe
 
-
 def _run_after_build_hook_fallback(built_apps):
 	"""Same behaviour as frappe.commands.utils.run_after_build_hook (v15.123+/v16)."""
 	# after_build: runs only for the apps that were just built, with no arguments
