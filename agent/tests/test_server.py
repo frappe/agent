@@ -110,3 +110,39 @@ class TestDockerLogin(unittest.TestCase):
         command = execute.call_args.args[0]
         self.assertEqual(command, "docker login -u bot --password-stdin registry.test")
         self.assertEqual(execute.call_args.kwargs["input"], "fake-registry-password")
+
+
+class TestReclaimableSize(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        self.benches_directory = os.path.join(self.directory, "benches")
+        os.makedirs(self.benches_directory)
+        with open(os.path.join(self.directory, "config.json"), "w") as f:
+            json.dump(
+                {
+                    "name": "f1-mumbai.frappe.cloud",
+                    "benches_directory": self.benches_directory,
+                    "nginx_directory": os.path.join(self.directory, "nginx"),
+                },
+                f,
+            )
+        self.server = Server(self.directory)
+
+    def tearDown(self):
+        shutil.rmtree(self.directory)
+
+    @patch.object(Server, "unused_image_size", return_value=[])
+    def test_a_server_without_archived_benches_has_nothing_archived(self, _):
+        # Server Cleanup failed with "could not convert string to float" from the du error
+        self.assertFalse(os.path.exists(self.server.archived_directory))
+
+        self.assertEqual(self.server.get_reclaimable_size()["archived"], "0.0GB")
+
+    @patch.object(Server, "unused_image_size", return_value=[])
+    def test_counts_the_archived_benches(self, _):
+        bench = os.path.join(self.server.archived_directory, "bench-0001")
+        os.makedirs(bench)
+        with open(os.path.join(bench, "file"), "wb") as f:
+            f.write(b"0" * (1024**3 // 50))
+
+        self.assertNotEqual(self.server.get_reclaimable_size()["archived"], "0.0GB")
