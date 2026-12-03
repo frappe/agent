@@ -209,10 +209,14 @@ class Server(Base):
     def get_reclaimable_size(self) -> dict[str, dict[str, float] | float]:
         """Checks archived (bench and site) and unused docker artefacts size"""
         archived_sites_directory = os.path.join(self.benches_directory, "*", "sites", "archived")
-        archived_folder_size = self.execute(
-            "du -sB1 /home/frappe/archived/ --exclude assets | awk '{print $1}'"
-        ).get("output")
-        archived_folder_size = float(archived_folder_size)
+        archived_folder_size = 0.0
+        # The directory is made on the first bench archive, so a new server has none
+        if os.path.exists(self.archived_directory):
+            archived_folder_size = float(
+                self.execute(f"du -sB1 {self.archived_directory} --exclude assets | awk '{{print $1}}'").get(
+                    "output"
+                )
+            )
 
         try:
             site_archived_folder_size = (
