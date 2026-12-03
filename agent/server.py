@@ -5,6 +5,7 @@ import ipaddress
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -55,6 +56,19 @@ def validate_ip_sources(ip_accept: list[str], ip_drop: list[str], proxy_ip: str 
     for source in sources:
         if not is_ip_network(source):
             raise AgentException({"error": f"{source!r} is not a valid IP address or CIDR."})
+
+
+def nginx_has_http2_fix() -> bool:
+    """HTTP/2 is on from nginx 1.31.9. Older versions keep it off, as #685 did.
+
+    Not cached: the agent keeps running when nginx is upgraded under it.
+    """
+    try:
+        output = subprocess.run(["/usr/sbin/nginx", "-v"], capture_output=True, text=True).stderr
+    except FileNotFoundError:
+        return False
+    match = re.search(r"nginx/(\d+)\.(\d+)\.(\d+)", output)
+    return bool(match) and tuple(map(int, match.groups())) >= (1, 31, 9)
 
 
 class Server(Base):
@@ -1317,6 +1331,7 @@ class Server(Base):
             options = {}
         options.update({"loader": PackageLoader("agent", "templates")})
         environment = Environment(**options)
+        environment.globals["nginx_http2"] = nginx_has_http2_fix()
         template = environment.get_template(template)
 
         with open(outfile, "w") as f:
