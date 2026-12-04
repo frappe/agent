@@ -1063,8 +1063,6 @@ class Bench(Base):
         patch_container_dir = os.path.join(bench_container_dir, *relative, filename)
 
         patch_path = patch_dir / filename
-        if patch_path.is_file():
-            return patch_container_dir
 
         with patch_path.open("w") as f:
             f.write(patch)
