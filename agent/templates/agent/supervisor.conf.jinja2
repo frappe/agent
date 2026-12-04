@@ -9,7 +9,8 @@ user={{ user }}
 directory={{ directory }}
 
 [program:redis]
-command=redis-server redis.conf
+; A hard reset can leave a broken tail on the AOF, and redis then refuses to start
+command=bash -c "[ ! -f redis.aof ] || echo y | redis-check-aof --fix redis.aof; exec redis-server redis.conf"
 autostart=true
 autorestart=true
 stdout_logfile={{ directory }}/logs/redis.log
