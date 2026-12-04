@@ -55,7 +55,9 @@ http {
 	more_set_headers 'Server: Frappe Cloud';
 
 	keepalive_timeout 10;
-	keepalive_requests 10;
+	# nginx 1.19.7 and later apply this limit to HTTP/2 connections too. A browser
+	# sends many requests at once on one HTTP/2 connection, so a small limit fails some.
+	keepalive_requests 1000;
 
 	{% if proxy_ip %}
 		real_ip_header X-Real-IP;
