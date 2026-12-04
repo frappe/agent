@@ -29,3 +29,12 @@ class TestProxyListenBacklog(unittest.TestCase):
 
         self.assertEqual(len(listen_lines), len(hosts))
         self.assertEqual(sum("backlog=4096" in line for line in listen_lines), 1)
+
+    def test_keepalive_requests_does_not_cut_http2_connections(self):
+        # nginx 1.19.7+ counts HTTP/2 streams against keepalive_requests. 10 sent GOAWAY after 10 streams.
+        template = Environment(loader=PackageLoader("agent", "templates")).get_template(
+            "nginx/nginx.conf.jinja2"
+        )
+        config = template.render(conf_directory="/home/frappe/benches/*/nginx.conf")
+
+        self.assertIn("keepalive_requests 1000;", config)
