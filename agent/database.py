@@ -7,6 +7,7 @@ from decimal import Decimal
 from typing import Any
 
 import peewee
+import pymysql
 
 # Letters, digits, `_`, `-` and spaces, as in the names of DocTypes and their columns
 SAFE_IDENTIFIER = re.compile(r"[\w \-]+")
@@ -20,13 +21,26 @@ def is_safe_identifier(name: str) -> bool:
     return bool(SAFE_IDENTIFIER.fullmatch(name))
 
 
+def is_positive(value: Any, types: type | tuple[type, ...]) -> bool:
+    """Return true if the value is a number of these types above zero. JSON's true and false are not."""
+    return isinstance(value, types) and not isinstance(value, bool) and value > 0
+
+
 class Database:
     def __init__(self, host, port, user, password, database):
         self.database_name = database
         self.db: CustomPeeweeDB = CustomPeeweeDB(database, user=user, password=password, host=host, port=port)
 
     # Methods
-    def execute_query(self, query: str, commit: bool = False, as_dict: bool = False) -> tuple[bool, Any]:
+    def execute_query(
+        self,
+        query: str,
+        commit: bool = False,
+        as_dict: bool = False,
+        read_only: bool = False,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+    ) -> tuple[bool, Any]:
         """
         This function will take the query and run in database.
 
@@ -35,7 +49,14 @@ class Database:
         str: The output of the query. It can be the output or error message as well
         """
         try:
-            return True, self._run_sql(query, commit=commit, as_dict=as_dict)
+            return True, self._run_sql(
+                query,
+                commit=commit,
+                as_dict=as_dict,
+                read_only=read_only,
+                timeout=timeout,
+                max_rows=max_rows,
+            )
         except (peewee.ProgrammingError, peewee.InternalError, peewee.OperationalError) as e:
             return False, str(e)
         except Exception:
@@ -568,7 +589,14 @@ WHERE
 
     # Private helper methods
     def _run_sql(  # noqa C901
-        self, query: str, commit: bool = False, as_dict: bool = False, allow_all_stmt_types: bool = False
+        self,
+        query: str,
+        commit: bool = False,
+        as_dict: bool = False,
+        allow_all_stmt_types: bool = False,
+        read_only: bool = False,
+        timeout: float | None = None,
+        max_rows: int | None = None,
     ) -> list[dict]:
         """
         Run sql query in database
@@ -582,6 +610,9 @@ WHERE
                 Otherwise it will return a dict of columns and data
         allow_all_stmt_types: True if you want to allow all type of sql statements
             Default: False
+        read_only: True to have MariaDB refuse every write, DDL included, whatever the query
+        timeout: Seconds a statement may run before MariaDB stops it
+        max_rows: Most rows to return per statement; `truncated` says when there were more
 
         Return Format:
         For as_dict = True:
@@ -595,7 +626,8 @@ WHERE
                     ...
                 ]
                 "query": "SELECT name, modified FROM `tabUser`",
-                "row_count": 10
+                "row_count": 10,
+                "truncated": False
             },
             ...
         ]
@@ -611,7 +643,8 @@ WHERE
                     ]
                 },
                 "query": "SELECT name, modified FROM `tabUser`",
-                "row_count": 10
+                "row_count": 10,
+                "truncated": False
             },
             ...
         ]
@@ -623,6 +656,7 @@ WHERE
         if len(queries) == 0:
             raise peewee.ProgrammingError("No query provided")
 
+        self._limit_session(read_only, timeout, max_rows)
         # Start transaction
         self.db.begin()
         results = []
@@ -637,17 +671,20 @@ WHERE
                     if not allow_all_stmt_types and self._is_tcl_query(q):
                         raise peewee.ProgrammingError("TCL query is not allowed to execute")
                     output = None
-                    row_count = None
-                    cursor = self.db.execute_sql(q)
+                    truncated = False
+                    cursor = self.db.execute_sql(q, unbuffered=bool(max_rows))
                     row_count = cursor.rowcount
                     if cursor.description:
-                        rows = cursor.fetchall()
+                        rows, truncated = self._fetch(cursor, max_rows)
+                        row_count = len(rows)
                         columns = [d[0] for d in cursor.description]
                         if as_dict:
                             output = list(map(lambda x: dict(zip(columns, x)), rows))
                         else:
                             output = {"columns": columns, "data": rows}
-                    results.append({"query": q, "output": output, "row_count": row_count})
+                    results.append(
+                        {"query": q, "output": output, "row_count": row_count, "truncated": truncated}
+                    )
             except:
                 # if query execution fails, rollback the transaction and raise the error
                 transaction.rollback()
@@ -667,6 +704,27 @@ WHERE
         with contextlib.suppress(Exception):
             self.db.close()
         return results
+
+    def _limit_session(self, read_only: bool, timeout: float | None, max_rows: int | None) -> None:
+        """Have MariaDB enforce the limits for the rest of this connection."""
+        if timeout is not None and not is_positive(timeout, (int, float)):
+            raise peewee.ProgrammingError("Timeout must be a positive number of seconds")
+        if max_rows is not None and not is_positive(max_rows, int):
+            raise peewee.ProgrammingError("Max rows must be a positive whole number")
+        if read_only:
+            # a prefix check on the query can be fooled, e.g. by a leading comment
+            self.db.execute_sql("SET SESSION TRANSACTION READ ONLY")
+        if timeout:
+            self.db.execute_sql(f"SET SESSION max_statement_time = {float(timeout)}")
+
+    def _fetch(self, cursor, max_rows: int | None) -> tuple[list, bool]:
+        """Rows of a result, at most `max_rows`, and whether there were more."""
+        if not max_rows:
+            return cursor.fetchall(), False
+        rows = cursor.fetchmany(max_rows + 1)
+        # an unbuffered cursor reads the rest off the connection without keeping it
+        cursor.close()
+        return rows[:max_rows], len(rows) > max_rows
 
     def _is_ddl_query(self, query: str) -> bool:
         return query.upper().startswith(("CREATE", "ALTER", "DROP", "TRUNCATE", "RENAME", "COMMENT"))
@@ -718,7 +776,13 @@ class CustomPeeweeDB(peewee.MySQLDatabase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
-    def execute_sql(self, sql, params=None, commit=SENTINEL):
+    def _cursor(self, commit, unbuffered: bool):
+        if unbuffered:
+            # streams rows from the server instead of reading them all on execute
+            return self.connection().cursor(pymysql.cursors.SSCursor)
+        return self.cursor(commit)
+
+    def execute_sql(self, sql, params=None, commit=SENTINEL, unbuffered=False):
         if commit is SENTINEL:
             if self.in_transaction():
                 commit = False
@@ -728,7 +792,7 @@ class CustomPeeweeDB(peewee.MySQLDatabase):
                 commit = not sql[:6].lower().startswith("select")
 
         with self.__exception_wrapper__:
-            cursor = self.cursor(commit)
+            cursor = self._cursor(commit, unbuffered)
             try:
                 cursor.execute(sql, params)
             except Exception:

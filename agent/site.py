@@ -1775,9 +1775,19 @@ print(">>>" + frappe.session.sid + "<<<")
     def _fetch_database_table_sizes(self, database: Database):
         return database.fetch_database_table_sizes()
 
-    def run_sql_query(self, query: str, commit: bool = False, as_dict: bool = False):
+    def run_sql_query(
+        self,
+        query: str,
+        commit: bool = False,
+        as_dict: bool = False,
+        read_only: bool = False,
+        timeout: float | None = None,
+        max_rows: int | None = None,
+    ):
         db = self.db_instance()
-        success, output = db.execute_query(query, commit=commit, as_dict=as_dict)
+        success, output = db.execute_query(
+            query, commit=commit, as_dict=as_dict, read_only=read_only, timeout=timeout, max_rows=max_rows
+        )
         response = {"success": success, "data": output}
         if not success and hasattr(db, "last_executed_query"):
             response["failed_query"] = db.last_executed_query
