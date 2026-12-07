@@ -26,6 +26,7 @@ from agent.database_server import DatabaseServer
 from agent.exceptions import BenchNotExistsException, SiteNotExistsException
 from agent.job import Job as AgentJob
 from agent.job import JobModel, connection
+from agent.log_pruner import validate_prune_request
 from agent.minio import Minio
 from agent.monitor import Monitor
 from agent.nginx_reload_manager import NginxReloadManager
@@ -703,6 +704,26 @@ def optimize_tables(bench, site):
     data = request.json or {}
     tables = data.get("tables")
     job = Server().benches[bench].sites[site].optimize_tables_job(tables=tables)
+    return {"job": job}
+
+
+@application.route("/benches/<string:bench>/sites/<string:site>/logs/prunable", methods=["GET"])
+@validate_bench_and_site
+def fetch_prunable_logs(bench, site):
+    return {"data": Server().benches[bench].sites[site].fetch_prunable_logs()}
+
+
+@application.route("/benches/<string:bench>/sites/<string:site>/logs/prune", methods=["POST"])
+@validate_bench_and_site
+def prune_logs(bench, site):
+    data = request.json or {}
+    doctypes = data.get("doctypes") or []
+    older_than_days = data.get("older_than_days")
+    try:
+        validate_prune_request(doctypes, older_than_days)
+    except ValueError as e:
+        return jsonify({"message": str(e)}), 400
+    job = Server().benches[bench].sites[site].prune_logs_job(doctypes, older_than_days)
     return {"job": job}
 
 
