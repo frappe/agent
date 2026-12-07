@@ -257,12 +257,25 @@ class TestDatabase(unittest.TestCase):
             # settings the query could otherwise turn back
             "SET SESSION TRANSACTION READ WRITE;\n/**/ DROP TABLE Person",
             "SET STATEMENT max_statement_time = 0 FOR SELECT SLEEP(1)",
+            # a `--` comment must not hide the line after it
+            "/**/ --\nSET STATEMENT tx_read_only = 0 FOR DROP TABLE Person /*\nSELECT 1 */",
         ):
             with self.subTest(query), self.assertRaises(Exception) as cm:
                 db._run_sql(query, read_only=True, as_dict=True)
             self.assertIn("read only mode", str(cm.exception))
-        data = db._run_sql("/* people */ SELECT * FROM Person", read_only=True, as_dict=True)
-        self.assertEqual(data[0]["row_count"], 5)
+        data = db._run_sql(
+            "/* people */ (SELECT * FROM Person LIMIT 1) UNION (SELECT * FROM Person LIMIT 1)",
+            read_only=True,
+            as_dict=True,
+        )
+        self.assertEqual(data[0]["row_count"], 1)
+
+    def test_run_sql_fn_in_read_only_mode_has_mariadb_refuse_writes(self):
+        db = self._db(self.db1__name, self.db1__username, self.db1__password)
+        # gets past the statement check, as a SELECT calling a function that writes would
+        with self.assertRaises(Exception) as cm:
+            db._run_sql("SELECT * FROM Person FOR UPDATE", read_only=True, as_dict=True)
+        self.assertIn("READ ONLY transaction", str(cm.exception))
 
     def test_run_sql_fn_after_a_read_only_call_can_write_again(self):
         db = self._db(self.db1__name, self.db1__username, self.db1__password)
@@ -294,6 +307,8 @@ class TestDatabase(unittest.TestCase):
             {"timeout": 0},
             {"timeout": 0.0000001},
             {"read_only": ""},
+            {"read_only": True, "commit": True},
+            {"timeout": 10**400},
             {"max_rows": True},
             {"max_rows": 1.5},
         ):
