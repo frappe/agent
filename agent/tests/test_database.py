@@ -282,6 +282,14 @@ class TestDatabase(unittest.TestCase):
         data = db._run_sql(query, read_only=True, as_dict=True)
         self.assertEqual(float(data[0]["output"][0]["t"]), 0)
 
+    def test_max_rows_stops_the_server_sending_more(self):
+        db = self._db(self.db1__name, self.db1__username, self.db1__password)
+        data = db._run_sql("SELECT * FROM Person", read_only=True, as_dict=True, max_rows=2)
+        # Three rows of five leave the server: the cap, and one to tell that more were cut
+        self.assertEqual(data[0]["row_count"], 3)
+        self.assertEqual(len(data[0]["output"]), 2)
+        self.assertTrue(data[0]["truncated"])
+
     def test_read_only_mode_refuses_writes_before_running_anything(self):
         db = self._db(self.db1__name, self.db1__username, self.db1__password)
         # The way out of a read only transaction: end it, switch the session back, then write
