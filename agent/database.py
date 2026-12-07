@@ -669,7 +669,8 @@ WHERE
         """
 
         queries = [x.strip() for x in query.split(";\n")]
-        queries = [x for x in queries if x and not x.startswith("--")]
+        # read only mode refuses a statement that starts with a comment, rather than skip it unseen
+        queries = [x for x in queries if x and (read_only or not x.startswith("--"))]
 
         if len(queries) == 0:
             raise peewee.ProgrammingError("No query provided")
