@@ -5,6 +5,7 @@ Works on Frappe v13 and above:
 - Older versions: runs the `after_build` / `after_app_build` hooks directly.
 - v16.60.0+: also builds framework islands first, like `bench build`.
 """
+
 import argparse
 import importlib
 import importlib.util
@@ -23,6 +24,7 @@ def _run_after_build_hook_fallback(built_apps):
     for app in frappe.get_all_apps():
         for fn in frappe.get_hooks("after_app_build", app_name=app):
             frappe.get_attr(fn)(built_apps)
+
 
 def _get_run_after_build_hook():
     try:
