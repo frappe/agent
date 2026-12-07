@@ -5,7 +5,7 @@ from shlex import quote
 
 from testcontainers.mysql import MySqlContainer
 
-from agent.database import Database
+from agent.database import Database, is_read_only_statement
 
 
 class DatabaseTestInstance:
@@ -247,6 +247,65 @@ class TestDatabase(unittest.TestCase):
         )
         self.assertEqual(data[0]["row_count"], 0)
 
+    def test_read_only_mode_runs_reads_and_caps_rows(self):
+        db = self._db(self.db1__name, self.db1__username, self.db1__password)
+        data = db._run_sql(
+            "SELECT * FROM Person;\nWITH p AS (SELECT id FROM Person) SELECT COUNT(*) FROM p;\nSHOW TABLES",
+            read_only=True,
+            as_dict=True,
+            max_rows=2,
+        )
+        self.assertEqual(len(data[0]["output"]), 2)
+        self.assertTrue(data[0]["truncated"])
+        self.assertFalse(data[1]["truncated"])
+        # The cap applies to each query: db1 has three tables
+        self.assertEqual(len(data[2]["output"]), 2)
+        self.assertTrue(data[2]["truncated"])
+
+    def test_read_only_mode_runs_other_reads(self):
+        db = self._db(self.db1__name, self.db1__username, self.db1__password)
+        data = db._run_sql(
+            "(SELECT id FROM Person WHERE id = 1) UNION (SELECT id FROM Person WHERE id = 2);\n"
+            "VALUES (1, 2);\nCHECK TABLE Person",
+            read_only=True,
+            as_dict=True,
+        )
+        self.assertEqual([row["id"] for row in data[0]["output"]], [1, 2])
+        self.assertEqual(len(data[1]["output"]), 1)
+        self.assertEqual(data[2]["output"][0]["Msg_text"], "OK")
+
+    def test_max_statement_time_is_set_only_when_given(self):
+        db = self._db(self.db1__name, self.db1__username, self.db1__password)
+        query = "SELECT @@max_statement_time AS t"
+        data = db._run_sql(query, read_only=True, as_dict=True, max_statement_time=1.5)
+        self.assertEqual(float(data[0]["output"][0]["t"]), 1.5)
+        data = db._run_sql(query, read_only=True, as_dict=True)
+        self.assertEqual(float(data[0]["output"][0]["t"]), 0)
+
+    def test_read_only_mode_refuses_writes_before_running_anything(self):
+        db = self._db(self.db1__name, self.db1__username, self.db1__password)
+        # The way out of a read only transaction: end it, switch the session back, then write
+        escape = "COMMIT;\nSET SESSION TRANSACTION READ WRITE;\nINSERT INTO Person (id, name) VALUES (6, 'X')"
+        for query in (
+            "INSERT INTO Person (id, name) VALUES (6, 'X')",
+            escape,
+            "/* a comment */ DROP TABLE Person",
+            "/*!DROP TABLE Person */",
+            "SELECT * FROM Person INTO OUTFILE '/tmp/people'",
+        ):
+            with self.subTest(query=query), self.assertRaises(Exception) as cm:
+                db._run_sql(query, read_only=True, as_dict=True)
+            self.assertIn("queries are allowed in read only mode", str(cm.exception))
+
+        data = db._run_sql("SELECT COUNT(*) AS n FROM Person", read_only=True, as_dict=True)
+        self.assertEqual(data[0]["output"][0]["n"], 5)
+
+    def test_read_only_mode_lets_the_database_refuse_a_locking_read(self):
+        db = self._db(self.db1__name, self.db1__username, self.db1__password)
+        with self.assertRaises(Exception) as cm:
+            db._run_sql("SELECT * FROM Person FOR UPDATE", read_only=True, as_dict=True)
+        self.assertIn("READ ONLY transaction", str(cm.exception))
+
     def test_create_user(self):
         db = self._db(self.db1__name, "root", self.instance.db_root_password)
 
@@ -478,3 +537,50 @@ class TestDatabase(unittest.TestCase):
         data = db.explain_queries([truncated, valid])
         self.assertNotIn(truncated, data)
         self.assertEqual(data[valid][0]["table"], "Product")
+
+
+class TestReadOnlyStatement(unittest.TestCase):
+    def test_reads_are_read_only(self):
+        for query in (
+            "SELECT 1",
+            "  select * from tabUser",
+            "/* why */ SELECT 1",
+            "-- why\nSELECT 1",
+            "# why\nSHOW TABLES",
+            "EXPLAIN SELECT 1",
+            "DESCRIBE tabUser",
+            "DESC tabUser",
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "(SELECT 1) UNION (SELECT 2)",
+            "( /* why */ (SELECT 1))",
+            "VALUES (1, 2)",
+            "CHECK TABLE tabUser",
+            "check tables tabUser, tabRole",
+        ):
+            with self.subTest(query=query):
+                self.assertTrue(is_read_only_statement(query))
+
+    def test_anything_else_is_not(self):
+        for query in (
+            "",
+            "-- only a comment",
+            "UPDATE tabUser SET enabled = 0",
+            "/* hidden */ DELETE FROM tabUser",
+            "COMMIT",
+            "SET SESSION TRANSACTION READ WRITE",
+            "/*!DROP TABLE tabUser */",
+            "SELECT 1 /*M! , 2 */",
+            "SELECT * FROM tabUser INTO OUTFILE '/tmp/users'",
+            "SELECT * FROM tabUser INTO DUMPFILE '/tmp/users'",
+            "CALL cleanup()",
+            "LOCK TABLES tabUser READ",
+            "DO SLEEP(1)",
+            "(UPDATE tabUser SET enabled = 0)",
+            "SET @x = 1",
+            "ANALYZE TABLE tabUser",
+            "ANALYZE SELECT 1",
+            "CHECKSUM TABLE tabUser",
+            "TABLE tabUser",
+        ):
+            with self.subTest(query=query):
+                self.assertFalse(is_read_only_statement(query))
