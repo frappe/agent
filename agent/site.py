@@ -19,6 +19,7 @@ import requests
 from agent.base import AgentException, Base
 from agent.database import Database
 from agent.job import job, step
+from agent.log_pruner import LogPruner
 from agent.mariadb_client import password_env
 from agent.offsite import get_rclone_provider, get_s3_client
 from agent.utils import b2mb, compute_file_hash, db_client_cli, db_dump_cli, get_size
@@ -1546,6 +1547,21 @@ print(">>>" + frappe.session.sid + "<<<")
             )
 
         return {"output": "\n\n".join(message_parts)}
+
+    def fetch_prunable_logs(self):
+        return LogPruner(self.db_instance()).stats()
+
+    @job("Prune Logs")
+    def prune_logs_job(self, doctypes: list[str], older_than_days: int):
+        deleted = self.prune_logs(doctypes, older_than_days)
+        # Deleted rows leave free pages in the table, so rebuild it to give the space back
+        if pruned_tables := [table for table, rows in deleted.items() if rows]:
+            self.optimize_tables(pruned_tables)
+        return {"deleted": deleted}
+
+    @step("Prune Logs")
+    def prune_logs(self, doctypes: list[str], older_than_days: int):
+        return LogPruner(self.db_instance()).prune(doctypes, older_than_days)
 
     @staticmethod
     def pick_stream_chunk_size(file_size_bytes, total_ram_bytes):
