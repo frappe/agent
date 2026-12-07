@@ -834,7 +834,7 @@ def run_sql(bench, site):
     query = request.json.get("query")
     commit = request.json.get("commit") or False
     as_dict = request.json.get("as_dict") or False
-    read_only = request.json.get("read_only") or False
+    read_only = request.json.get("read_only", False)
     timeout = request.json.get("timeout")
     max_rows = request.json.get("max_rows")
     return Response(
