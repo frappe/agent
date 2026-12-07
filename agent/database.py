@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import math
 import re
 from decimal import Decimal
 from typing import Any
@@ -11,8 +10,11 @@ import peewee
 
 # Letters, digits, `_`, `-` and spaces, as in the names of DocTypes and their columns
 SAFE_IDENTIFIER = re.compile(r"[\w \-]+")
-# Whitespace and comments before a statement's first word
-LEADING_COMMENTS = re.compile(r"(?:\s+|/\*.*?\*/|--\s[^\n]*|#[^\n]*)*", re.DOTALL)
+# What read only mode lets come before a statement's first word: whitespace, `/* */` comments and
+# brackets. Kept this narrow so it cannot read differently from MariaDB, e.g. where a `--` comment ends.
+STATEMENT_PREFIX = re.compile(r"(?:[ \t\n\r\f\v]+|/\*.*?\*/|\()*", re.DOTALL)
+# MariaDB's own maximum for max_statement_time, in seconds
+MAX_TIMEOUT = 31536000
 # Statements that only read, the only ones allowed in read only mode
 READ_STATEMENTS = ("SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN")
 
@@ -37,7 +39,7 @@ def is_read_query(query: str) -> bool:
     """
     if "/*!" in query or "/*M!" in query.upper():
         return False
-    first_word = re.match(r"[A-Za-z]+", query[LEADING_COMMENTS.match(query).end() :])
+    first_word = re.match(r"[A-Za-z_]+", query[STATEMENT_PREFIX.match(query).end() :])
     return bool(first_word) and first_word.group().upper() in READ_STATEMENTS
 
 
@@ -625,9 +627,10 @@ WHERE
                 Otherwise it will return a dict of columns and data
         allow_all_stmt_types: True if you want to allow all type of sql statements
             Default: False
-        read_only: True to have MariaDB refuse every write, DDL included, whatever the query
+        read_only: True to allow only SELECT, WITH, SHOW, DESCRIBE and EXPLAIN, with MariaDB refusing writes
         timeout: Seconds a statement may run before MariaDB stops it
-        max_rows: Most rows to return per statement; `truncated` says when there were more
+        max_rows: Most rows to return per statement; `truncated` says when there were more.
+                A SELECT with its own LIMIT is still read in full, then cut
 
         Return Format:
         For as_dict = True:
@@ -689,7 +692,7 @@ WHERE
         timeout: float | None,
         max_rows: int | None,
     ) -> list[dict]:
-        self._limit_session(read_only, timeout, max_rows)
+        self._limit_session(read_only, commit, timeout, max_rows)
         # Start transaction
         self.db.begin()
         results = []
@@ -742,15 +745,20 @@ WHERE
                     transaction.rollback()
         return results
 
-    def _limit_session(self, read_only: bool, timeout: float | None, max_rows: int | None) -> None:
+    def _limit_session(
+        self, read_only: bool, commit: bool, timeout: float | None, max_rows: int | None
+    ) -> None:
         """Have MariaDB enforce the limits for the rest of this connection.
 
         A query can change these settings, so only read only mode, which refuses SET, keeps them.
         """
         if not isinstance(read_only, bool):
             raise peewee.ProgrammingError("Read only must be true or false")
-        if timeout is not None and not (is_number(timeout) and math.isfinite(timeout) and timeout >= 0.001):
-            raise peewee.ProgrammingError("Timeout must be a number of seconds, at least 0.001")
+        if read_only and commit:
+            raise peewee.ProgrammingError("Cannot commit in read only mode")
+        # a comparison, not float(): JSON allows integers too big for one
+        if timeout is not None and not (is_number(timeout) and 0.001 <= timeout <= MAX_TIMEOUT):
+            raise peewee.ProgrammingError(f"Timeout must be a number of seconds from 0.001 to {MAX_TIMEOUT}")
         if max_rows is not None and not (is_number(max_rows) and isinstance(max_rows, int) and max_rows > 0):
             raise peewee.ProgrammingError("Max rows must be a positive whole number")
         if read_only:
@@ -759,7 +767,8 @@ WHERE
         if timeout is not None:
             self.db.execute_sql(f"SET SESSION max_statement_time = {float(timeout)}")
         if max_rows is not None:
-            # caps a SELECT without its own LIMIT on the server, so a huge result is never sent
+            # caps a SELECT on the server, so a huge result is never sent. A query's own LIMIT
+            # takes precedence: then only the response is cut.
             self.db.execute_sql(f"SET SESSION sql_select_limit = {max_rows + 1}")
 
     def _is_ddl_query(self, query: str) -> bool:
