@@ -260,8 +260,6 @@ class TestDatabase(unittest.TestCase):
             # a `--` comment must not hide the line after it
             "/**/ --\nSET STATEMENT tx_read_only = 0 FOR DROP TABLE Person /*\nSELECT 1 */",
             "-- people\nSELECT * FROM Person",
-            # the timeout is per statement
-            "SELECT * FROM Person LOCK IN SHARE MODE;\nSELECT SLEEP(1)",
         ):
             with self.subTest(query), self.assertRaises(Exception) as cm:
                 db._run_sql(query, read_only=True, as_dict=True)
@@ -272,6 +270,16 @@ class TestDatabase(unittest.TestCase):
             as_dict=True,
         )
         self.assertEqual(data[0]["row_count"], 1)
+
+    def test_run_sql_fn_in_read_only_mode_runs_one_statement_as_written(self):
+        db = self._db(self.db1__name, self.db1__username, self.db1__password)
+        # the timeout is per statement, so MariaDB must refuse a second one
+        with self.assertRaises(Exception) as cm:
+            db._run_sql("SELECT * FROM Person LOCK IN SHARE MODE;\nSELECT SLEEP(1)", read_only=True)
+        self.assertIn("SQL syntax", str(cm.exception))
+        # not split where a comment ends in a semicolon
+        data = db._run_sql("SELECT * FROM Person -- people;\n-- all of them", read_only=True, as_dict=True)
+        self.assertEqual(data[0]["row_count"], 5)
 
     def test_run_sql_fn_in_read_only_mode_has_mariadb_refuse_writes(self):
         db = self._db(self.db1__name, self.db1__username, self.db1__password)
