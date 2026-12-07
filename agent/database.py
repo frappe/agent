@@ -682,6 +682,11 @@ WHERE
             # float() so the value from the request can't add SQL of its own
             self.db.execute_sql(f"SET SESSION max_statement_time = {float(max_statement_time)}")
 
+        if max_rows:
+            max_rows = int(max_rows)
+            # The server stops at the cap, so a big result isn't loaded only to be cut. A query's LIMIT wins
+            self.db.execute_sql(f"SET SESSION sql_select_limit = {max_rows + 1}")
+
         # Start transaction
         self.db.begin()
         results = []
