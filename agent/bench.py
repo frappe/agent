@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import string
+import subprocess
 import tempfile
 import traceback
 from contextlib import suppress
@@ -21,6 +22,7 @@ from urllib.parse import urlparse
 
 import requests
 
+from agent import code_reader
 from agent.app import App
 from agent.base import AgentException, Base
 from agent.exceptions import InvalidSiteConfigException, SiteNotExistsException
@@ -204,6 +206,50 @@ class Bench(Base):
             command = f"docker exec {as_root} -w {workdir} {interactive} {service}.1.{task} {command}"
 
         return self.execute(command, input=input, non_zero_throw=non_zero_throw)
+
+    def read_code(self, tool: str, args: list[str]) -> dict:
+        """Run one read-only command on the bench's app code. See agent.code_reader for what's allowed."""
+        command, paths = code_reader.build_command(tool, args)
+        container = ["docker", "exec", "-w", code_reader.APPS_DIRECTORY, self.container_name()]
+        # Symlinks are followed inside the container, where the code is, before anything is read
+        resolved = self.run_code_command([*container, "realpath", "-e", "--", *paths])
+        if resolved.returncode:
+            raise code_reader.CodeReadError(resolved.stdout.strip() or "A path doesn't exist")
+        if not all(code_reader.is_inside_apps(path) for path in resolved.stdout.splitlines()):
+            raise code_reader.CodeReadError("Paths must stay inside the bench's apps directory")
+
+        timeout = ["timeout", str(code_reader.TIMEOUT_SECONDS)]
+        try:
+            result = self.run_code_command([*container, *timeout, *command])
+        except subprocess.TimeoutExpired as error:
+            raise code_reader.CodeReadError("The command took too long. Narrow it down.") from error
+        output = result.stdout
+        truncated = len(output) > code_reader.MAX_OUTPUT_CHARS
+        return {
+            "output": output[: code_reader.MAX_OUTPUT_CHARS],
+            "returncode": result.returncode,
+            "truncated": truncated,
+        }
+
+    def run_code_command(self, command: list[str]) -> subprocess.CompletedProcess:
+        # A list, never a shell: the arguments come from outside the server
+        return subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=code_reader.TIMEOUT_SECONDS + 10,
+            check=False,
+        )
+
+    def container_name(self) -> str:
+        """The container that runs the bench's code."""
+        if self.bench_config.get("single_container"):
+            return self.name
+        service = f"{self.name}_worker_default"
+        task = self.execute(f"docker service ps -f desired-state=Running -q --no-trunc {service}")["output"]
+        return f"{service}.1.{task.split()[0]}"
 
     @step("New Site")
     def bench_new_site(self, name, mariadb_root_password, admin_password):
