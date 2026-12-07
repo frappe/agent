@@ -247,6 +247,43 @@ class TestDatabase(unittest.TestCase):
         )
         self.assertEqual(data[0]["row_count"], 0)
 
+    def test_run_sql_fn_in_read_only_mode_refuses_every_write(self):
+        db = self._db(self.db1__name, self.db1__username, self.db1__password)
+        # a leading comment gets past the DDL prefix check, so MariaDB itself must refuse
+        for query in ("/**/ DROP TABLE Person", "INSERT INTO Person (id, name) VALUES (6, 'X')"):
+            with self.subTest(query), self.assertRaises(Exception) as cm:
+                db._run_sql(query, read_only=True, as_dict=True)
+            self.assertIn("READ ONLY", str(cm.exception))
+        data = db._run_sql("SELECT * FROM Person", read_only=True, as_dict=True)
+        self.assertEqual(data[0]["row_count"], 5)
+
+    def test_run_sql_fn_with_max_rows_returns_at_most_that_many(self):
+        db = self._db(self.db1__name, self.db1__username, self.db1__password)
+        data = db._run_sql(
+            "SELECT * FROM Person;\nSELECT * FROM Product WHERE id = 1", as_dict=True, max_rows=2
+        )
+        self.assertEqual((data[0]["row_count"], data[0]["truncated"]), (2, True))
+        self.assertEqual(len(data[0]["output"]), 2)
+        self.assertEqual((data[1]["row_count"], data[1]["truncated"]), (1, False))
+
+    def test_run_sql_fn_with_timeout_stops_a_slow_statement(self):
+        db = self._db(self.db1__name, self.db1__username, self.db1__password)
+        success, output = db.execute_query("SELECT SLEEP(5)", timeout=0.5)
+        self.assertFalse(success)
+        self.assertIn("max_statement_time exceeded", output)
+
+    def test_execute_query_refuses_invalid_limits(self):
+        db = self._db(self.db1__name, self.db1__username, self.db1__password)
+        for limits in (
+            {"timeout": "1; DROP TABLE Person"},
+            {"timeout": 0},
+            {"max_rows": True},
+            {"max_rows": 1.5},
+        ):
+            with self.subTest(limits):
+                success, _ = db.execute_query("SELECT 1", **limits)
+                self.assertFalse(success)
+
     def test_create_user(self):
         db = self._db(self.db1__name, "root", self.instance.db_root_password)
 
