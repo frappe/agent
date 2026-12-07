@@ -259,8 +259,9 @@ class TestDatabase(unittest.TestCase):
             "SET STATEMENT max_statement_time = 0 FOR SELECT SLEEP(1)",
             # a `--` comment must not hide the line after it
             "/**/ --\nSET STATEMENT tx_read_only = 0 FOR DROP TABLE Person /*\nSELECT 1 */",
-            # refused, not skipped as before
-            "SELECT * FROM Person;\n-- products\nSELECT * FROM Product",
+            "-- people\nSELECT * FROM Person",
+            # the timeout is per statement
+            "SELECT * FROM Person LOCK IN SHARE MODE;\nSELECT SLEEP(1)",
         ):
             with self.subTest(query), self.assertRaises(Exception) as cm:
                 db._run_sql(query, read_only=True, as_dict=True)
@@ -311,6 +312,7 @@ class TestDatabase(unittest.TestCase):
             {"read_only": ""},
             {"read_only": True, "commit": True},
             {"timeout": 10**400},
+            {"max_rows": 2**63},
             {"max_rows": True},
             {"max_rows": 1.5},
         ):
