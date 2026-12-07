@@ -845,9 +845,14 @@ def run_sql(bench, site):
     query = request.json.get("query")
     commit = request.json.get("commit") or False
     as_dict = request.json.get("as_dict") or False
+    max_rows = request.json.get("max_rows")
+    max_statement_time = request.json.get("max_statement_time")
     return Response(
         json.dumps(
-            Server().benches[bench].sites[site].run_sql_query(query, commit, as_dict),
+            Server()
+            .benches[bench]
+            .sites[site]
+            .run_sql_query(query, commit, as_dict, max_rows, max_statement_time),
             cls=JSONEncoderForSQLQueryResult,
         ),
         mimetype="application/json",

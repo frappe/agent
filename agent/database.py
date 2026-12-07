@@ -12,6 +12,25 @@ import peewee
 SAFE_IDENTIFIER = re.compile(r"[\w \-]+")
 
 
+# The statements a read only query may run. A read only transaction refuses writes, but a query
+# could end it with COMMIT and change the session back to read write, so nothing else may run.
+READ_ONLY_STATEMENT = re.compile(
+    r"(SELECT|SHOW|EXPLAIN|DESCRIBE|DESC|WITH|VALUES|CHECK\s+TABLES?)\b", re.IGNORECASE
+)
+# Comments, and the parentheses that may open a query such as `(SELECT ...) UNION (SELECT ...)`
+LEADING_COMMENTS_AND_PARENS = re.compile(r"^(\s+|\(|/\*.*?\*/|--[^\n]*(\n|$)|#[^\n]*(\n|$))+", re.DOTALL)
+
+
+def is_read_only_statement(query: str) -> bool:
+    """Whether one statement only reads. MariaDB runs what is in /*! ... */ comments, so those fail."""
+    if "/*!" in query or "/*M!" in query.upper():
+        return False
+    text = LEADING_COMMENTS_AND_PARENS.sub("", query)
+    if not READ_ONLY_STATEMENT.match(text):
+        return False
+    return not re.search(r"\bINTO\s+(OUTFILE|DUMPFILE)\b", text, re.IGNORECASE)
+
+
 def is_safe_identifier(name: str) -> bool:
     """Return true if the name of a table or column can go into SQL in backticks or quotes.
 
@@ -26,7 +45,15 @@ class Database:
         self.db: CustomPeeweeDB = CustomPeeweeDB(database, user=user, password=password, host=host, port=port)
 
     # Methods
-    def execute_query(self, query: str, commit: bool = False, as_dict: bool = False) -> tuple[bool, Any]:
+    def execute_query(
+        self,
+        query: str,
+        commit: bool = False,
+        as_dict: bool = False,
+        read_only: bool = False,
+        max_rows: int | None = None,
+        max_statement_time: float | None = None,
+    ) -> tuple[bool, Any]:
         """
         This function will take the query and run in database.
 
@@ -35,7 +62,14 @@ class Database:
         str: The output of the query. It can be the output or error message as well
         """
         try:
-            return True, self._run_sql(query, commit=commit, as_dict=as_dict)
+            return True, self._run_sql(
+                query,
+                commit=commit,
+                as_dict=as_dict,
+                read_only=read_only,
+                max_rows=max_rows,
+                max_statement_time=max_statement_time,
+            )
         except (peewee.ProgrammingError, peewee.InternalError, peewee.OperationalError) as e:
             return False, str(e)
         except Exception:
@@ -568,7 +602,14 @@ WHERE
 
     # Private helper methods
     def _run_sql(  # noqa C901
-        self, query: str, commit: bool = False, as_dict: bool = False, allow_all_stmt_types: bool = False
+        self,
+        query: str,
+        commit: bool = False,
+        as_dict: bool = False,
+        allow_all_stmt_types: bool = False,
+        read_only: bool = False,
+        max_rows: int | None = None,
+        max_statement_time: float | None = None,
     ) -> list[dict]:
         """
         Run sql query in database
@@ -582,6 +623,10 @@ WHERE
                 Otherwise it will return a dict of columns and data
         allow_all_stmt_types: True if you want to allow all type of sql statements
             Default: False
+        read_only: True to run only SELECT, SHOW, EXPLAIN, DESCRIBE, WITH, VALUES and CHECK TABLE
+            queries, in a read only transaction. For queries that users write. Implies commit=False.
+        max_rows: Return at most this many rows of each query, and mark the result `truncated`
+        max_statement_time: Stop each query that runs longer than this many seconds. Default: no limit
 
         Return Format:
         For as_dict = True:
@@ -623,6 +668,20 @@ WHERE
         if len(queries) == 0:
             raise peewee.ProgrammingError("No query provided")
 
+        if read_only:
+            commit = False
+            # Every query is checked before any runs, so an earlier one can't change what a later one may do
+            if not all(is_read_only_statement(q) for q in queries):
+                raise peewee.ProgrammingError(
+                    "Only SELECT, SHOW, EXPLAIN, DESCRIBE, WITH, VALUES and CHECK TABLE queries"
+                    " are allowed in read only mode"
+                )
+            self.db.execute_sql("SET SESSION TRANSACTION READ ONLY")
+
+        if max_statement_time:
+            # float() so the value from the request can't add SQL of its own
+            self.db.execute_sql(f"SET SESSION max_statement_time = {float(max_statement_time)}")
+
         # Start transaction
         self.db.begin()
         results = []
@@ -640,14 +699,20 @@ WHERE
                     row_count = None
                     cursor = self.db.execute_sql(q)
                     row_count = cursor.rowcount
+                    truncated = False
                     if cursor.description:
-                        rows = cursor.fetchall()
+                        rows = cursor.fetchmany(max_rows + 1) if max_rows else cursor.fetchall()
+                        if max_rows and len(rows) > max_rows:
+                            rows, truncated = rows[:max_rows], True
                         columns = [d[0] for d in cursor.description]
                         if as_dict:
                             output = list(map(lambda x: dict(zip(columns, x)), rows))
                         else:
                             output = {"columns": columns, "data": rows}
-                    results.append({"query": q, "output": output, "row_count": row_count})
+                    result = {"query": q, "output": output, "row_count": row_count}
+                    if max_rows:
+                        result["truncated"] = truncated
+                    results.append(result)
             except:
                 # if query execution fails, rollback the transaction and raise the error
                 transaction.rollback()
