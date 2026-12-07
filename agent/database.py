@@ -672,15 +672,16 @@ WHERE
 
         if not isinstance(read_only, bool):
             raise peewee.ProgrammingError("Read only must be true or false")
-        queries = [x.strip() for x in query.split(";\n")]
-        # read only mode refuses a statement that starts with a comment, rather than skip it unseen
-        queries = [x for x in queries if x and (read_only or not x.startswith("--"))]
+        if read_only:
+            # one statement, as written: the timeout is per statement, and locks last until the
+            # transaction ends. MariaDB refuses a second one, as multiple statements are off.
+            queries = [query.strip()] if query and query.strip() else []
+        else:
+            queries = [x.strip() for x in query.split(";\n")]
+            queries = [x for x in queries if x and not x.startswith("--")]
 
         if len(queries) == 0:
             raise peewee.ProgrammingError("No query provided")
-        # the timeout is per statement, and locks last until the transaction ends
-        if read_only and len(queries) > 1:
-            raise peewee.ProgrammingError("Only one query at a time is allowed in read only mode")
 
         try:
             return self._run_queries(
@@ -768,7 +769,7 @@ WHERE
         if max_rows is not None and not (
             is_number(max_rows) and isinstance(max_rows, int) and 0 < max_rows < MAX_ROWS
         ):
-            raise peewee.ProgrammingError("Max rows must be a positive whole number")
+            raise peewee.ProgrammingError(f"Max rows must be a whole number from 1 to {MAX_ROWS - 1}")
         if read_only:
             # MariaDB refuses writes even from what gets past the statement check, like a stored function
             self.db.execute_sql("SET SESSION TRANSACTION READ ONLY")
