@@ -15,6 +15,8 @@ SAFE_IDENTIFIER = re.compile(r"[\w \-]+")
 STATEMENT_PREFIX = re.compile(r"(?:[ \t\n\r\f\v]+|/\*.*?\*/|\()*", re.DOTALL)
 # MariaDB's own maximum for max_statement_time, in seconds
 MAX_TIMEOUT = 31536000
+# Above it, max_rows + 1 would pass MariaDB's maximum for sql_select_limit
+MAX_ROWS = 2**63 - 1
 # Statements that only read, the only ones allowed in read only mode
 READ_STATEMENTS = ("SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN")
 
@@ -627,7 +629,7 @@ WHERE
                 Otherwise it will return a dict of columns and data
         allow_all_stmt_types: True if you want to allow all type of sql statements
             Default: False
-        read_only: True to allow only SELECT, WITH, SHOW, DESCRIBE and EXPLAIN, with MariaDB refusing writes
+        read_only: True to allow one SELECT, WITH, SHOW, DESCRIBE or EXPLAIN, with MariaDB refusing writes
         timeout: Seconds a statement may run before MariaDB stops it
         max_rows: Most rows to return per statement; `truncated` says when there were more.
                 A SELECT with its own LIMIT is still read in full, then cut
@@ -668,12 +670,17 @@ WHERE
         ]
         """
 
+        if not isinstance(read_only, bool):
+            raise peewee.ProgrammingError("Read only must be true or false")
         queries = [x.strip() for x in query.split(";\n")]
         # read only mode refuses a statement that starts with a comment, rather than skip it unseen
         queries = [x for x in queries if x and (read_only or not x.startswith("--"))]
 
         if len(queries) == 0:
             raise peewee.ProgrammingError("No query provided")
+        # the timeout is per statement, and locks last until the transaction ends
+        if read_only and len(queries) > 1:
+            raise peewee.ProgrammingError("Only one query at a time is allowed in read only mode")
 
         try:
             return self._run_queries(
@@ -753,14 +760,14 @@ WHERE
 
         A query can change these settings, so only read only mode, which refuses SET, keeps them.
         """
-        if not isinstance(read_only, bool):
-            raise peewee.ProgrammingError("Read only must be true or false")
         if read_only and commit:
             raise peewee.ProgrammingError("Cannot commit in read only mode")
         # a comparison, not float(): JSON allows integers too big for one
         if timeout is not None and not (is_number(timeout) and 0.001 <= timeout <= MAX_TIMEOUT):
             raise peewee.ProgrammingError(f"Timeout must be a number of seconds from 0.001 to {MAX_TIMEOUT}")
-        if max_rows is not None and not (is_number(max_rows) and isinstance(max_rows, int) and max_rows > 0):
+        if max_rows is not None and not (
+            is_number(max_rows) and isinstance(max_rows, int) and 0 < max_rows < MAX_ROWS
+        ):
             raise peewee.ProgrammingError("Max rows must be a positive whole number")
         if read_only:
             # MariaDB refuses writes even from what gets past the statement check, like a stored function
