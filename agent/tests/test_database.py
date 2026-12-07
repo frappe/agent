@@ -249,13 +249,28 @@ class TestDatabase(unittest.TestCase):
 
     def test_run_sql_fn_in_read_only_mode_refuses_every_write(self):
         db = self._db(self.db1__name, self.db1__username, self.db1__password)
-        # a leading comment gets past the DDL prefix check, so MariaDB itself must refuse
-        for query in ("/**/ DROP TABLE Person", "INSERT INTO Person (id, name) VALUES (6, 'X')"):
+        for query in (
+            # a leading comment gets past the DDL prefix check
+            "/**/ DROP TABLE Person",
+            "/*!50000 DROP TABLE Person */",
+            "INSERT INTO Person (id, name) VALUES (6, 'X')",
+            # settings the query could otherwise turn back
+            "SET SESSION TRANSACTION READ WRITE;\n/**/ DROP TABLE Person",
+            "SET STATEMENT max_statement_time = 0 FOR SELECT SLEEP(1)",
+        ):
             with self.subTest(query), self.assertRaises(Exception) as cm:
                 db._run_sql(query, read_only=True, as_dict=True)
-            self.assertIn("READ ONLY", str(cm.exception))
-        data = db._run_sql("SELECT * FROM Person", read_only=True, as_dict=True)
+            self.assertIn("read only mode", str(cm.exception))
+        data = db._run_sql("/* people */ SELECT * FROM Person", read_only=True, as_dict=True)
         self.assertEqual(data[0]["row_count"], 5)
+
+    def test_run_sql_fn_after_a_read_only_call_can_write_again(self):
+        db = self._db(self.db1__name, self.db1__username, self.db1__password)
+        success, _ = db.execute_query("INSERT INTO Person (id, name) VALUES (6, 'X')", read_only=True)
+        self.assertFalse(success)
+        db._run_sql("INSERT INTO Person (id, name) VALUES (6, 'X')", commit=True)
+        data = db._run_sql("SELECT * FROM Person", as_dict=True)
+        self.assertEqual(data[0]["row_count"], 6)
 
     def test_run_sql_fn_with_max_rows_returns_at_most_that_many(self):
         db = self._db(self.db1__name, self.db1__username, self.db1__password)
@@ -277,6 +292,8 @@ class TestDatabase(unittest.TestCase):
         for limits in (
             {"timeout": "1; DROP TABLE Person"},
             {"timeout": 0},
+            {"timeout": 0.0000001},
+            {"read_only": ""},
             {"max_rows": True},
             {"max_rows": 1.5},
         ):
