@@ -16,6 +16,7 @@ from rq.exceptions import NoSuchJobError
 from rq.job import Job as RQJob
 from rq.job import JobStatus
 
+from agent import code_reader
 from agent.backup_log import InvalidRange, parse_range
 from agent.base import AgentException
 from agent.builder import ImageBuilder
@@ -778,6 +779,16 @@ def fetch_database_table_schema(bench, site):
         )
     )
     return {"job": job}
+
+
+@application.route("/benches/<string:bench>/code/read", methods=["POST"])
+@validate_bench
+def read_bench_code(bench):
+    data = request.json or {}
+    try:
+        return Server().benches[bench].read_code(data.get("tool"), data.get("args") or [])
+    except code_reader.CodeReadError as error:
+        return {"error": str(error)}, 400
 
 
 @application.route(
