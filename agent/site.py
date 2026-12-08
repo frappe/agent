@@ -22,6 +22,7 @@ from agent.job import job, step
 from agent.log_pruner import LogPruner
 from agent.mariadb_client import password_env
 from agent.offsite import get_rclone_provider, get_s3_client
+from agent.streamed_upload import StreamedUploads
 from agent.utils import b2mb, compute_file_hash, db_client_cli, db_dump_cli, get_size
 
 if TYPE_CHECKING:
@@ -1185,6 +1186,11 @@ print(">>>" + frappe.session.sid + "<<<")
                                     "rclone",
                                     "rcat",
                                     *s3_flags,
+                                    # Log the result and bytes sent, so the step output shows what rcat did
+                                    "-v",
+                                    "--stats",
+                                    "1h",
+                                    "--stats-one-line",
                                     # Keep rclone's memory footprint small. earlyoom (running on the
                                     # hosts) kills the highest OOM-score non-avoided process under
                                     # memory pressure; the DB is on its --avoid list, so a fat rclone
@@ -1440,56 +1446,12 @@ print(">>>" + frappe.session.sid + "<<<")
         if failed_uploads or len(rclone_results) != len(files_to_stream):
             raise AgentException({"traceback": f"Streaming backup upload to S3 failed: {failed_uploads}"})
 
+        # rcat can exit 0 and leave no object, so fail unless every object is in S3
+        sizes, log = StreamedUploads(s3_flags, s3_env, bucket, prefix).verify(s3_names, rclone_results)
+
         # Rebuild the structured response press's backup callback expects:
         # `backups` keyed by type with file/size/url, and `offsite` mapping
         # each uploaded filename to its path inside the bucket.
-        #
-        # Sizes are read back with rclone (not boto3) so we reuse the exact
-        # S3 flags the upload succeeded with - the offsite auth can omit
-        # REGION, which makes boto3 build an invalid endpoint but rclone
-        # tolerates it. The size is best-effort metadata: a lookup hiccup must
-        # never fail a backup that already uploaded successfully.
-        def get_uploaded_size(s3_name):
-            try:
-                listing = subprocess.run(
-                    [
-                        "rclone",
-                        "lsjson",
-                        *s3_flags,
-                        # The uploads are already done; this is best-effort
-                        # metadata. Bound it like the rcat uploads so a transient
-                        # S3 outage after upload can't wedge the worker forever -
-                        # rclone's own timeouts plus a hard Python backstop ensure
-                        # we fall through to size 0 instead of hanging.
-                        "--contimeout",
-                        "60s",
-                        "--timeout",
-                        "60s",
-                        "--retries",
-                        "1",
-                        "--low-level-retries",
-                        "3",
-                        f":s3:{bucket}/{prefix}/{s3_name}",
-                    ],
-                    capture_output=True,
-                    env=s3_env,
-                    timeout=120,
-                )
-                if listing.returncode != 0:
-                    print(f"rclone lsjson failed for {s3_name}: {listing.stderr.decode()}")
-                    return 0
-                entries = json.loads(listing.stdout.decode() or "[]")
-                return entries[0]["Size"] if entries else 0
-            except (
-                ValueError,
-                KeyError,
-                IndexError,
-                OSError,
-                subprocess.TimeoutExpired,
-            ) as e:
-                print(f"Could not determine uploaded size for {s3_name}: {e}")
-                return 0
-
         backup_files = {}
         uploaded_files = {}
         for file in files_to_stream:
@@ -1497,13 +1459,13 @@ print(">>>" + frappe.session.sid + "<<<")
             offsite_path = os.path.join(prefix, s3_name)
             backup_files[file_types[file]] = {
                 "file": s3_name,
-                "size": get_uploaded_size(s3_name),
+                "size": sizes[file],
                 "url": f"https://{self.name}/backups/{s3_name}",
                 "path": offsite_path,
             }
             uploaded_files[s3_name] = offsite_path
 
-        return {"backups": backup_files, "offsite": uploaded_files}
+        return {"backups": backup_files, "offsite": uploaded_files, "output": log}
 
     @job("Optimize Tables")
     def optimize_tables_job(self, tables: list[str] | None):
