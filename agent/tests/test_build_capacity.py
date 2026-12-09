@@ -50,7 +50,30 @@ class TestComputeStats(unittest.TestCase):
         self.assertAlmostEqual(compute_stats(Snapshot(0, 0, 0, {}), Snapshot(10, 30, 40, {}))["cpu"], 0.75)
 
     def test_window_is_the_time_between_snapshots(self):
-        self.assertEqual(compute_stats(Snapshot(70, 0, 0, {}), Snapshot(100, 0, 0, {}))["window_seconds"], 30)
+        self.assertEqual(
+            compute_stats(Snapshot(70, 0, 0, {}), Snapshot(100, 5, 10, {}))["window_seconds"], 30
+        )
+
+    def test_clock_going_back_is_an_error(self):
+        with self.assertRaisesRegex(AssertionError, "Clock went back"):
+            compute_stats(Snapshot(100, 0, 0, {}), Snapshot(90, 5, 10, {}))
+
+    def test_same_instant_is_an_error(self):
+        with self.assertRaisesRegex(AssertionError, "Clock went back"):
+            compute_stats(Snapshot(100, 0, 0, {}), Snapshot(100, 5, 10, {}))
+
+    def test_disk_busy_time_going_back_is_an_error(self):
+        # A disk detached and attached again under the same name restarts its counter
+        with self.assertRaisesRegex(AssertionError, "Disk busy time went back"):
+            compute_stats(Snapshot(0, 0, 0, {"sda": 5000}), Snapshot(10, 5, 10, {"sda": 100}))
+
+    def test_cpu_time_standing_still_is_an_error(self):
+        with self.assertRaisesRegex(AssertionError, "CPU time went back"):
+            compute_stats(Snapshot(0, 0, 10, {}), Snapshot(10, 0, 10, {}))
+
+    def test_cpu_load_out_of_range_is_an_error(self):
+        with self.assertRaisesRegex(AssertionError, "CPU load out of range"):
+            compute_stats(Snapshot(0, 0, 0, {}), Snapshot(10, 20, 10, {}))
 
 
 class TestGetBuildCapacity(unittest.TestCase):
@@ -121,8 +144,19 @@ class TestGetBuildCapacity(unittest.TestCase):
             self.assertEqual(get_build_capacity(THRESHOLDS)["window_seconds"], 1)
 
     def test_stores_a_reading_when_nothing_is_stored(self):
-        with patch("agent.build_capacity.take_snapshot", return_value=Snapshot(100, 0, 1, {})):
+        first = Snapshot(100, 0, 1, {})
+        second = Snapshot(101, 1, 2, {})
+        with patch("agent.build_capacity.take_snapshot", side_effect=[first, second]):
             get_build_capacity(THRESHOLDS)
+        self.assertEqual(self.stored_at(), 100)
+
+    def test_replaces_stored_reading_from_the_future(self):
+        # The clock went back: keeping this reading would force 1 s windows until it expires
+        self.store(Snapshot(150, 0, 0, {}))
+        first = Snapshot(100, 0, 1, {})
+        second = Snapshot(101, 1, 2, {})
+        with patch("agent.build_capacity.take_snapshot", side_effect=[first, second]):
+            self.assertEqual(get_build_capacity(THRESHOLDS)["window_seconds"], 1)
         self.assertEqual(self.stored_at(), 100)
 
     def test_replaces_stored_reading_once_it_is_25_seconds_old(self):

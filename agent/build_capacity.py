@@ -53,11 +53,18 @@ def take_snapshot() -> Snapshot:
 
 def compute_stats(old: Snapshot, new: Snapshot) -> dict:
     window = new.taken_at - old.taken_at
+    assert window > 0, f"Clock went back: window is {window:.3f} s"
+
     # A disk missing from the older reading has no delta, only its lifetime total
     busy_ms = [new.disk_busy_ms[d] - old.disk_busy_ms[d] for d in new.disk_busy_ms if d in old.disk_busy_ms]
-    io_busy = min(1.0, max(busy_ms) / (window * 1000)) if busy_ms and window > 0 else 0.0
+    assert all(b >= 0 for b in busy_ms), f"Disk busy time went back: {busy_ms}"
+    io_busy = min(1.0, max(busy_ms) / (window * 1000)) if busy_ms else 0.0
+
     cpu_total = new.cpu_total - old.cpu_total
-    cpu = (new.cpu_busy - old.cpu_busy) / cpu_total if cpu_total > 0 else 0.0
+    assert cpu_total > 0, f"CPU time went back or stood still: {cpu_total:.3f} s"
+    cpu = (new.cpu_busy - old.cpu_busy) / cpu_total
+    assert 0 <= cpu <= 1, f"CPU load out of range: {cpu:.3f}"
+
     return {"io_busy": io_busy, "cpu": cpu, "window_seconds": window}
 
 
@@ -69,8 +76,9 @@ def get_build_capacity(thresholds: dict) -> dict:
     new = take_snapshot()
     age = new.taken_at - stored.taken_at if stored else None
 
-    # Keep one reading about 30 s back, so calls a few seconds apart share it
-    if age is None or age >= REPLACE_AFTER:
+    # Keep one reading about 30 s back, so calls a few seconds apart share it.
+    # A reading from the future (the clock went back) is replaced, not kept until it expires
+    if age is None or age < 0 or age >= REPLACE_AFTER:
         redis.set(BASELINE_KEY, json.dumps(asdict(new)), ex=BASELINE_EXPIRY)
 
     # Too short a gap is noise: measure this call's own 1 s window instead
