@@ -19,6 +19,7 @@ from rq.job import JobStatus
 from agent import code_reader
 from agent.backup_log import InvalidRange, parse_range
 from agent.base import AgentException
+from agent.build_capacity import get_build_capacity
 from agent.builder import ImageBuilder, PatchImageBuilder
 from agent.database import JSONEncoderForSQLQueryResult
 from agent.database_physical_backup import DatabasePhysicalBackup
@@ -219,6 +220,11 @@ def build_image():
     )
     job = image_builder.run_remote_builder()
     return {"job": job}
+
+
+@application.route("/builder/capacity", methods=["POST"])
+def build_capacity():
+    return get_build_capacity(request.json)
 
 
 @application.route("/builder/patch_build", methods=["POST"])
