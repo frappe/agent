@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import io
+import os
 import pickle
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-from agent.base import PUBLISH_INTERVAL_SECONDS, Base, Throttle
+from agent.base import LOG_BLOCK_BYTES, PUBLISH_INTERVAL_SECONDS, Base, Throttle
 from agent.exceptions import AgentException
 
 
@@ -86,3 +88,52 @@ class TestThrottle(unittest.TestCase):
         restored = pickle.loads(pickle.dumps(base))
 
         self.assertEqual(restored.publish_output.seconds, PUBLISH_INTERVAL_SECONDS)
+
+
+class TestRetrieveLog(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.base = Base()
+        self.base.logs_directory = self.directory.name
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def write(self, name: str, text: str):
+        with open(os.path.join(self.directory.name, name), "w") as log:
+            log.write(text)
+
+    def test_without_lines_or_search_the_whole_log_is_sent(self):
+        self.write("web.error.log", "one\ntwo\nthree\n")
+
+        self.assertEqual(self.base.retrieve_log("web.error.log"), "one\ntwo\nthree\n")
+
+    def test_lines_sends_only_the_last_lines(self):
+        self.write("web.error.log", "".join(f"line {i}\n" for i in range(100)))
+
+        self.assertEqual(self.base.retrieve_log("web.error.log", lines=3), "line 97\nline 98\nline 99\n")
+
+    def test_the_last_lines_of_a_log_larger_than_a_block_are_whole(self):
+        line = "x" * 99 + "\n"
+        self.write("worker.error.log", line * (3 * LOG_BLOCK_BYTES // len(line)) + "the end\n")
+
+        tail = self.base.retrieve_log("worker.error.log", lines=2)
+
+        self.assertEqual(tail, line + "the end\n")
+
+    def test_lines_beyond_the_log_send_all_of_it(self):
+        self.write("web.error.log", "one\ntwo")
+
+        self.assertEqual(self.base.retrieve_log("web.error.log", lines=50), "one\ntwo")
+
+    def test_search_sends_the_last_matching_lines_with_case_ignored(self):
+        self.write("worker.error.log", "ok\nTimeoutError: a\nok\ntimeouterror: b\nTIMEOUTERROR: c\n")
+
+        found = self.base.retrieve_log("worker.error.log", lines=2, search="TimeoutError")
+
+        self.assertEqual(found, "timeouterror: b\nTIMEOUTERROR: c\n")
+
+    def test_a_name_that_isnt_a_listed_log_is_not_read(self):
+        self.write("web.error.log", "one\n")
+
+        self.assertEqual(self.base.retrieve_log("../web.error.log", lines=5), "")
