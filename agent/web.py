@@ -18,7 +18,7 @@ from rq.job import JobStatus
 
 from agent import code_reader
 from agent.backup_log import InvalidRange, parse_range
-from agent.base import AgentException
+from agent.base import MAX_LOG_LINES, MAX_LOG_SEARCH_CHARS, AgentException
 from agent.builder import ImageBuilder
 from agent.database import JSONEncoderForSQLQueryResult
 from agent.database_physical_backup import DatabasePhysicalBackup
@@ -443,7 +443,7 @@ def get_bench_logs(bench):
 @application.route("/benches/<string:bench>/logs/<string:log>")
 @validate_bench
 def get_bench_log(bench, log):
-    return {log: Server().benches[bench].retrieve_log(log)}
+    return {log: Server().benches[bench].retrieve_log(log, **log_window())}
 
 
 @application.route("/benches/<string:bench>/sites/<string:site>")
@@ -461,7 +461,14 @@ def get_logs(bench, site):
 @application.route("/benches/<string:bench>/sites/<string:site>/logs/<string:log>")
 @validate_bench_and_site
 def get_log(bench, site, log):
-    return {log: Server().benches[bench].sites[site].retrieve_log(log)}
+    return {log: Server().benches[bench].sites[site].retrieve_log(log, **log_window())}
+
+
+def log_window() -> dict:
+    """The optional `lines` and `search` arguments of a log read; without them, the whole log is sent."""
+    lines = request.args.get("lines", type=int)
+    search = (request.args.get("search") or "")[:MAX_LOG_SEARCH_CHARS]
+    return {"lines": min(max(lines, 1), MAX_LOG_LINES) if lines else None, "search": search or None}
 
 
 @application.route("/benches/<string:bench>/sites/<string:site>/sid", methods=["GET", "POST"])
