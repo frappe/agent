@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import time
 import traceback
+from collections import deque
 from contextlib import suppress
 from datetime import datetime
 from functools import partial
@@ -26,6 +27,9 @@ if TYPE_CHECKING:
     from agent.job import Job, Step
 
 PUBLISH_INTERVAL_SECONDS = 2
+MAX_LOG_LINES = 10_000
+MAX_LOG_SEARCH_CHARS = 200
+LOG_BLOCK_BYTES = 64 * 1024
 
 
 class Throttle:
@@ -347,10 +351,15 @@ class Base:
         except FileNotFoundError:
             return []
 
-    def retrieve_log(self, name):
+    def retrieve_log(self, name, lines: int | None = None, search: str | None = None):
+        """The log's text. With `lines`, only its last lines; with `search`, its last lines that hold it."""
         if name not in {x["name"] for x in self.logs}:
             return ""
         log_file = os.path.join(self.logs_directory, name)
+        if search:
+            return matching_lines(log_file, lines or MAX_LOG_LINES, search)
+        if lines:
+            return last_lines(log_file, lines)
         with open(log_file) as lf:
             return lf.read()
 
@@ -359,3 +368,28 @@ class Base:
         if hasattr(self, "_config_file_lock") and self._config_file_lock:
             with suppress(Exception):
                 self._config_file_lock.release()
+
+
+def last_lines(path: str, count: int) -> str:
+    """The file's last `count` lines, read from its end, so a large log isn't read whole."""
+    with open(path, "rb") as file:
+        end = file.seek(0, os.SEEK_END)
+        data = b""
+        # One newline more than asked for, so the first kept line is whole
+        while end > 0 and data.count(b"\n") <= count:
+            step = min(LOG_BLOCK_BYTES, end)
+            end -= step
+            file.seek(end)
+            data = file.read(step) + data
+    return b"".join(data.splitlines(keepends=True)[-count:]).decode(errors="replace")
+
+
+def matching_lines(path: str, count: int, search: str) -> str:
+    """The last `count` lines of the file that hold `search`, case ignored."""
+    needle = search.lower()
+    kept: deque[str] = deque(maxlen=count)
+    with open(path, errors="replace") as file:
+        for line in file:
+            if needle in line.lower():
+                kept.append(line)
+    return "".join(kept)
