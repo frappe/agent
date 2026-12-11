@@ -44,6 +44,75 @@ class TestCheckVersion(unittest.TestCase):
                 self.assertEqual(ValidationManager.check_version(actual, expected), want)
 
 
+<<<<<<< HEAD
+=======
+class TestOptionalFrappeDependencies(unittest.TestCase):
+    def validate(self, whatsapp_version: str | None):
+        from agent.builder import ValidationManager
+
+        manager = ValidationManager.__new__(ValidationManager)
+        helpdesk = {"tool": {"bench": {"optional-frappe-dependencies": {"whatsapp": ">=1.7.0,<2.0.0"}}}}
+        manager.pmf = {"helpdesk": {"repo_path": "", "pyproject": helpdesk, "packagejsons": []}}
+        if whatsapp_version:
+            whatsapp = {"project": {"version": whatsapp_version}}
+            manager.pmf["whatsapp"] = {"repo_path": "", "pyproject": whatsapp, "packagejsons": []}
+        manager._validate_frappe_dependencies()
+
+    def test_optional_app_in_range_or_not_on_the_bench_passes(self):
+        self.validate("1.8.0")
+        self.validate(None)
+
+    def test_optional_app_out_of_range_fails_the_build(self):
+        for version in ("1.6.1", "2.0.0"):
+            with self.subTest(version=version), self.assertRaises(Exception) as raised:
+                self.validate(version)
+            self.assertEqual(
+                raised.exception.args,
+                ("Incompatible app version found", "helpdesk", "whatsapp", version, ">=1.7.0,<2.0.0"),
+            )
+
+
+class TestParseAdditionalPackages(unittest.TestCase):
+    def test_reads_legacy_and_tool_frappe_cloud_keys(self):
+        from agent.builder import ContextManager
+
+        pyproject = """
+[tool.frappe-cloud]
+apt-dependencies = ["poppler-utils", "libmagic1"]
+
+[deploy.dependencies.apt]
+packages = ["libmagic1", " ffmpeg "]
+"""
+        with tempfile.TemporaryDirectory() as build_directory:
+            app_path = os.path.join(build_directory, "apps", "my_app")
+            os.makedirs(app_path)
+            with open(os.path.join(app_path, "pyproject.toml"), "w") as f:
+                f.write(pyproject)
+
+            context = SimpleNamespace(
+                build_directory=build_directory,
+                clone_instructions=[{"app": "my_app"}],
+            )
+            packages = ContextManager._parse_additional_packages(context)
+
+        self.assertEqual(packages, ["libmagic1", "ffmpeg", "poppler-utils"])
+
+
+class TestStampStepEnd(unittest.TestCase):
+    def test_done_line_gets_the_utc_time_the_step_ended(self):
+        from agent.builder import stamp_step_end
+
+        stamped = stamp_step_end("#12 DONE 3.2s\n")
+        self.assertRegex(stamped, r"^#12 DONE 3\.2s \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\n$")
+
+    def test_other_build_lines_are_left_unchanged(self):
+        from agent.builder import stamp_step_end
+
+        for line in ["#12 CACHED\n", "#12 [stage-1 4/9] RUN bench build\n", "#12 0.512 DONE in 3s\n"]:
+            self.assertEqual(stamp_step_end(line), line)
+
+
+>>>>>>> c2fb2ea (feat(build): Check an optional app's version when the bench has it)
 class TestBuildContext(unittest.TestCase):
     def test_build_context_includes_the_asset_store_script(self):
         from agent.builder import ContextManager
