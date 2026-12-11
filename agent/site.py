@@ -9,6 +9,7 @@ import subprocess
 import tarfile
 import threading
 import time
+from collections import Counter
 from datetime import datetime
 from shlex import quote
 from typing import TYPE_CHECKING
@@ -701,9 +702,33 @@ class Site(Base):
             raise Exception(
                 f"Site not ready for migration after {WAIT_TIMEOUT}s."
                 f" Site might have lot of jobs in queue. Try again later."
+                f"{self.describe_queued_jobs()}"
             )
 
         return data
+
+    def describe_queued_jobs(self) -> str:
+        """Name the jobs that block the update, so the user knows which ones to look at"""
+        try:
+            jobs = self.get_queued_jobs()
+        except Exception:
+            # The step fails either way, a broken listing must not hide that error
+            return ""
+        if not jobs:
+            return ""
+        return f" Queued jobs: {json.dumps(jobs)}"
+
+    def get_queued_jobs(self, limit: int = 20) -> dict[str, int]:
+        """Queued and running background jobs of the site, as job name to count, largest count first"""
+        kwargs = quote(json.dumps({"site": self.name, "key": "job_name"}))
+        command = f"execute frappe.utils.background_jobs.get_jobs --kwargs {kwargs}"
+        output = self.bench_execute(command)["output"]
+        # `bench execute` prints nothing for an empty result, and warnings can come before the JSON
+        lines = (output or "").strip().splitlines()
+        if not lines:
+            return {}
+        names = json.loads(lines[-1]).get(self.name) or []
+        return dict(Counter(str(name) for name in names).most_common(limit))
 
     @step("Clear Backup Directory")
     def clear_backup_directory(self):
