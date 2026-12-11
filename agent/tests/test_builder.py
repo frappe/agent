@@ -44,6 +44,32 @@ class TestCheckVersion(unittest.TestCase):
                 self.assertEqual(ValidationManager.check_version(actual, expected), want)
 
 
+class TestOptionalFrappeDependencies(unittest.TestCase):
+    def validate(self, whatsapp_version: str | None):
+        from agent.builder import ValidationManager
+
+        manager = ValidationManager.__new__(ValidationManager)
+        helpdesk = {"tool": {"bench": {"optional-frappe-dependencies": {"whatsapp": ">=1.7.0,<2.0.0"}}}}
+        manager.pmf = {"helpdesk": {"repo_path": "", "pyproject": helpdesk, "packagejsons": []}}
+        if whatsapp_version:
+            whatsapp = {"project": {"version": whatsapp_version}}
+            manager.pmf["whatsapp"] = {"repo_path": "", "pyproject": whatsapp, "packagejsons": []}
+        manager._validate_frappe_dependencies()
+
+    def test_optional_app_in_range_or_not_on_the_bench_passes(self):
+        self.validate("1.8.0")
+        self.validate(None)
+
+    def test_optional_app_out_of_range_fails_the_build(self):
+        for version in ("1.6.1", "2.0.0"):
+            with self.subTest(version=version), self.assertRaises(Exception) as raised:
+                self.validate(version)
+            self.assertEqual(
+                raised.exception.args,
+                ("Incompatible app version found", "helpdesk", "whatsapp", version, ">=1.7.0,<2.0.0"),
+            )
+
+
 class TestParseAdditionalPackages(unittest.TestCase):
     def test_reads_legacy_and_tool_frappe_cloud_keys(self):
         from agent.builder import ContextManager
