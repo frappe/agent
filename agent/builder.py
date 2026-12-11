@@ -478,11 +478,11 @@ class ValidationManager(Base, JobMixin):
             if (pypr := pm["pyproject"]) is None:
                 continue
 
-            frappe_deps = pypr.get("tool", {}).get("bench", {}).get("frappe-dependencies")
-            if not frappe_deps:
-                continue
-
-            self._check_frappe_dependencies(app, frappe_deps)
+            # An optional app is held to its range only when the bench has it.
+            bench_table = pypr.get("tool", {}).get("bench", {})
+            for table in ("frappe-dependencies", "optional-frappe-dependencies"):
+                if frappe_deps := bench_table.get(table):
+                    self._check_frappe_dependencies(app, frappe_deps)
 
     def _check_frappe_dependencies(self, app: str, frappe_deps: dict[str, str]):
         for dep_app, expected in frappe_deps.items():
