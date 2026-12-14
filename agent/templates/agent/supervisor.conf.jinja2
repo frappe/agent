@@ -18,8 +18,9 @@ stderr_logfile={{ directory }}/logs/redis.error.log
 user={{ user }}
 directory={{ directory }}
 
+{# backup-download runs here only, so a long download can't delay the backup worker. #}
 [program:worker]
-command=bash -c "{{ directory }}/repo/wait-for-it.sh redis://127.0.0.1:{{ redis_port }} && exec {{ directory }}/env/bin/rq worker --disable-job-desc-logging {% if sentry_dsn %}--sentry-dsn '{{ sentry_dsn }}'{% endif %} --url redis://127.0.0.1:{{ redis_port }} high default low"
+command=bash -c "{{ directory }}/repo/wait-for-it.sh redis://127.0.0.1:{{ redis_port }} && exec {{ directory }}/env/bin/rq worker --disable-job-desc-logging {% if sentry_dsn %}--sentry-dsn '{{ sentry_dsn }}'{% endif %} --url redis://127.0.0.1:{{ redis_port }} high default low backup-download"
 environment=PYTHONUNBUFFERED=1
 autostart=true
 autorestart=true

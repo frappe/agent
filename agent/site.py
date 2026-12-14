@@ -21,7 +21,7 @@ from agent.database import Database
 from agent.job import job, step
 from agent.log_pruner import LogPruner
 from agent.mariadb_client import password_env
-from agent.offsite import get_rclone_provider, get_s3_client
+from agent.offsite import get_rclone_s3_options, get_s3_client
 from agent.streamed_upload import StreamedUploads
 from agent.utils import b2mb, compute_file_hash, db_client_cli, db_dump_cli, get_size
 
@@ -1054,30 +1054,7 @@ print(">>>" + frappe.session.sid + "<<<")
             # required key (or carries an unsupported provider) instead of
             # letting a raw KeyError abort it with an opaque traceback.
             try:
-                # press stores PROVIDER as a human label (e.g. "AWS S3"), not
-                # rclone's provider name, so map it to (--s3-provider, endpoint).
-                rclone_provider, endpoint = get_rclone_provider(auth)
-                s3_flags = [
-                    "--s3-provider",
-                    rclone_provider,
-                    "--s3-region",
-                    auth["REGION"],
-                    "--s3-endpoint",
-                    endpoint,
-                    "--s3-env-auth=true",
-                ]
-                # Credentials go via env (--s3-env-auth) instead of CLI flags so
-                # they don't leak into the process table. GOMEMLIMIT/GOGC cap
-                # rclone's Go heap so it stays a small earlyoom target. Built
-                # once and reused for every rclone invocation (uploads AND the
-                # lsjson size lookups in finalize_streamed_offsite_backup).
-                s3_env = {
-                    **os.environ,
-                    "GOMEMLIMIT": "400MiB",
-                    "GOGC": "20",
-                    "AWS_ACCESS_KEY_ID": auth["ACCESS_KEY"],
-                    "AWS_SECRET_ACCESS_KEY": auth["SECRET_KEY"],
-                }
+                s3_flags, s3_env = get_rclone_s3_options(auth)
             except KeyError as e:
                 raise AgentException(
                     {"traceback": f"Offsite backup auth missing/unsupported key: {e}"}

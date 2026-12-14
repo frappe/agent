@@ -280,6 +280,16 @@ class Server(Base):
 
         return get_backup_jobs(site, start, end)
 
+    @job("Prepare Backup Download", priority="backup-download")
+    def prepare_backup_download_job(self, manifest: dict, destination: dict, auth: dict):
+        return self.prepare_backup_download(manifest, destination, auth)
+
+    @step("Prepare Backup Download")
+    def prepare_backup_download(self, manifest: dict, destination: dict, auth: dict):
+        from agent.backup_download import BackupDownload
+
+        return BackupDownload(manifest, destination, auth).run()
+
     @job("Push Images to Registry")
     def push_images_to_registry(self, images: list[str], registry_settings: dict[str, str]) -> None:
         return self._push_images_to_registry(images, registry_settings)
