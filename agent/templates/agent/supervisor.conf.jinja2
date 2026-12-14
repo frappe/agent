@@ -18,9 +18,8 @@ stderr_logfile={{ directory }}/logs/redis.error.log
 user={{ user }}
 directory={{ directory }}
 
-{# backup-download runs here only, so a long download can't delay the backup worker. #}
 [program:worker]
-command=bash -c "{{ directory }}/repo/wait-for-it.sh redis://127.0.0.1:{{ redis_port }} && exec {{ directory }}/env/bin/rq worker --disable-job-desc-logging {% if sentry_dsn %}--sentry-dsn '{{ sentry_dsn }}'{% endif %} --url redis://127.0.0.1:{{ redis_port }} high default low backup-download"
+command=bash -c "{{ directory }}/repo/wait-for-it.sh redis://127.0.0.1:{{ redis_port }} && exec {{ directory }}/env/bin/rq worker --disable-job-desc-logging {% if sentry_dsn %}--sentry-dsn '{{ sentry_dsn }}'{% endif %} --url redis://127.0.0.1:{{ redis_port }} high default low"
 environment=PYTHONUNBUFFERED=1
 autostart=true
 autorestart=true
@@ -51,6 +50,21 @@ stderr_logfile={{ directory }}/logs/worker_backup.error.log
 user={{ user }}
 directory={{ directory }}
 
+{# Backup downloads run for hours, so they get a worker of their own and touch no other queue. #}
+[program:worker_backup_download]
+command=bash -c "{{ directory }}/repo/wait-for-it.sh redis://127.0.0.1:{{ redis_port }} && exec {{ directory }}/env/bin/rq worker --disable-job-desc-logging {% if sentry_dsn %}--sentry-dsn '{{ sentry_dsn }}'{% endif %} --url redis://127.0.0.1:{{ redis_port }} backup-download"
+environment=PYTHONUNBUFFERED=1
+autostart=true
+autorestart=true
+stopwaitsecs=60
+killasgroup=true
+numprocs=1
+process_name=%(program_name)s-%(process_num)d
+stdout_logfile={{ directory }}/logs/worker_backup_download.log
+stderr_logfile={{ directory }}/logs/worker_backup_download.error.log
+user={{ user }}
+directory={{ directory }}
+
 {% if is_proxy_server or is_standalone %}
 [program:nginx_reload_manager]
 command=bash -c "{{ directory }}/repo/wait-for-it.sh redis://127.0.0.1:{{ redis_port }} && exec {{directory}}/env/bin/python {{ directory }}/repo/agent/nginx_reload_manager.py"
@@ -66,7 +80,7 @@ directory={{ directory }}
 
 [group:agent]
 
-{% set programs = "web, redis, worker, worker_backup" %}
+{% set programs = "web, redis, worker, worker_backup, worker_backup_download" %}
 
 {% if is_proxy_server or is_standalone %}
     {% set programs = programs + ", nginx_reload_manager" %}

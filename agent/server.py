@@ -978,6 +978,7 @@ class Server(Base):
         for worker in range(self.backup_workers):
             worker_name = f"agent:worker_backup-{worker}"
             self.execute(f"sudo supervisorctl restart {worker_name}", non_zero_throw=False)
+        self.execute("sudo supervisorctl restart agent:worker_backup_download-0", non_zero_throw=False)
 
         self.execute("sudo supervisorctl restart agent:web")
         run_patches()
@@ -1006,7 +1007,7 @@ class Server(Base):
 
         # Stop required services
         if restart_rq_workers:
-            for group in ("worker", "worker_backup"):
+            for group in ("worker", "worker_backup", "worker_backup_download"):
                 for worker_id in supervisor_status.get(group, {}):
                     self.execute(
                         f"sudo supervisorctl stop agent:{group}-{worker_id}",
@@ -1051,6 +1052,7 @@ class Server(Base):
                 self.execute(f"sudo supervisorctl start agent:worker-{i}")
             for i in range(self.backup_workers):
                 self.execute(f"sudo supervisorctl start agent:worker_backup-{i}", non_zero_throw=False)
+            self.execute("sudo supervisorctl start agent:worker_backup_download-0", non_zero_throw=False)
 
         if restart_web_workers:
             self.execute("sudo supervisorctl start agent:web")
