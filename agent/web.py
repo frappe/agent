@@ -313,7 +313,7 @@ def cleanup_unused_files():
 @application.route("/server/backup-downloads", methods=["POST"])
 def prepare_backup_download():
     data = request.json
-    job = Server().prepare_backup_download_job(data["manifest"], data["destination"], data["auth"])
+    job = Server().prepare_backup_download_job(data["archives"], data["auth"])
     return {"job": job}
 
 

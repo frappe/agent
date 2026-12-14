@@ -5,12 +5,15 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from typing import ClassVar
+from unittest.mock import Mock, patch
 
-from agent.backup_download import BackupDownload, Manifest, write_tar
+from agent.backup_download import BackupDownload, prepare_archives
+from agent.backup_manifest import Manifest, write_tar
 from agent.base import AgentException
 from agent.site import Site
 
@@ -29,6 +32,7 @@ def file_entry(path: str, data: bytes) -> dict:
         "path": path,
         "sha256": sha(data),
         "size": len(data),
+        "version": 1,
         "mtime": MTIME,
         "mode": 0o644,
     }
@@ -51,8 +55,9 @@ class ManifestTestCase(unittest.TestCase):
                 f.write(json.dumps(line) + "\n")
         return Manifest(path)
 
-    def store(self, manifest: Manifest, data: bytes, stored: bytes | None = None):
-        self.objects[manifest.object_key(sha(data))] = data if stored is None else stored
+    def store(self, manifest: Manifest, data: bytes, stored: bytes | None = None, version: int = 1):
+        key = manifest.object_key({"sha256": sha(data), "version": version})
+        self.objects[key] = data if stored is None else stored
 
     def open_object(self, key: str):
         return io.BytesIO(self.objects[key])
@@ -129,7 +134,93 @@ class TestWriteTar(ManifestTestCase):
             self.build(manifest)
 
 
+class TestObjectVersions(ManifestTestCase):
+    def test_object_key_names_the_exact_version(self):
+        manifest = self.manifest([])
+        digest = sha(b"x")
+
+        key = manifest.object_key({"sha256": digest, "version": 3})
+
+        self.assertEqual(key, f"{STORE}/{digest[:2]}/{digest[2:4]}/{digest}.v3")
+
+    def test_tar_uses_the_version_the_manifest_lists(self):
+        # v1 holds other content under the same sha256 (a hash conflict), v2 the real file
+        manifest = self.manifest([{**file_entry("files/a.txt", b"real"), "version": 2}])
+        self.store(manifest, b"real", stored=b"conflicting", version=1)
+        self.store(manifest, b"real", version=2)
+
+        with tarfile.open(fileobj=io.BytesIO(self.build(manifest))) as tar:
+            self.assertEqual(tar.extractfile(f"./{SITE}/public/files/a.txt").read(), b"real")
+
+    def test_wrong_version_fails_instead_of_restoring_other_content(self):
+        manifest = self.manifest([file_entry("files/a.txt", b"real")])
+        self.store(manifest, b"real", stored=b"conflicting", version=1)
+
+        with self.assertRaisesRegex(AgentException, "does not match the manifest"):
+            self.build(manifest)
+
+
+class TestBenchBackupCompatibility(ManifestTestCase):
+    """The tar must look like `bench backup`'s, which Frappe's restore expects."""
+
+    FILES: ClassVar[dict] = {
+        "files/a.txt": b"alpha",
+        "files/sub/b.pdf": b"beta" * 300,
+        "files/sub/deep/c": b"",
+    }
+
+    def write_site_files(self, sites: str):
+        for path, data in self.FILES.items():
+            full_path = os.path.join(sites, SITE, "public", path)
+            os.makedirs(os.path.dirname(full_path), exist_ok=True)
+            with open(full_path, "wb") as f:
+                f.write(data)
+
+    def manifest_for_files(self) -> Manifest:
+        dirs = [dir_entry(d) for d in ("files", "files/sub", "files/sub/deep")]
+        manifest = self.manifest(dirs + [file_entry(p, d) for p, d in self.FILES.items()])
+        for data in self.FILES.values():
+            self.store(manifest, data)
+        return manifest
+
+    def test_member_names_match_bench_backup(self):
+        sites = os.path.join(self.directory, "sites")
+        self.write_site_files(sites)
+        reference = os.path.join(self.directory, "reference.tar")
+        # What frappe.utils.backups.backup_files runs, from the sites directory
+        subprocess.run(["tar", "-cf", reference, f"./{SITE}/public/files"], cwd=sites, check=True)
+
+        with tarfile.open(reference) as tar:
+            expected = sorted(tar.getnames())
+        with tarfile.open(fileobj=io.BytesIO(self.build(self.manifest_for_files()))) as tar:
+            actual = sorted(tar.getnames())
+
+        self.assertEqual(actual, expected)
+
+    def test_frappe_restore_extracts_into_the_site(self):
+        tar_path = os.path.join(self.directory, "files.tar")
+        with open(tar_path, "wb") as f:
+            f.write(self.build(self.manifest_for_files()))
+        site_directory = os.path.join(self.directory, SITE)
+        os.makedirs(site_directory)
+
+        # What frappe.installer.extract_files runs, from the site directory
+        subprocess.run(["tar", "xf", tar_path, "--strip", "2"], cwd=site_directory, check=True)
+
+        for path, data in self.FILES.items():
+            with open(os.path.join(site_directory, "public", path), "rb") as f:
+                self.assertEqual(f.read(), data)
+
+
 class TestManifestValidation(ManifestTestCase):
+    def test_file_without_an_object_version_is_refused(self):
+        entry = file_entry("files/a.txt", b"x")
+        for version in (None, 0, "1", True):
+            with self.subTest(version=version):
+                manifest = self.manifest([{**entry, "version": version}])
+                with self.assertRaisesRegex(AgentException, "no object version"):
+                    list(manifest.entries())
+
     def test_paths_outside_files_are_refused(self):
         for path in ("../etc/passwd", "/etc/passwd", "files/../../x", "other/a.txt", "filesystem/a"):
             with self.subTest(path=path):
@@ -209,3 +300,28 @@ class TestBackupDownloadRun(ManifestTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPrepareArchives(unittest.TestCase):
+    def test_failed_archive_deletes_the_ones_already_uploaded(self):
+        archives = [
+            {"name": name, "manifest": {"bucket": "b", "key": f"{name}.manifest"}, "destination": {}}
+            for name in ("public", "private")
+        ]
+        public, private = Mock(), Mock()
+        private.run.side_effect = AgentException({"traceback": "rcat"})
+
+        builds = patch("agent.backup_download.BackupDownload", side_effect=[public, private])
+        with builds, self.assertRaises(AgentException):
+            prepare_archives(archives, {})
+
+        public.delete.assert_called_once()
+        private.delete.assert_not_called()
+
+    def test_returns_each_archive_by_name(self):
+        archives = [{"name": "public", "manifest": {}, "destination": {}}]
+        public = Mock()
+        public.run.return_value = {"key": "k", "size": 10}
+
+        with patch("agent.backup_download.BackupDownload", return_value=public):
+            self.assertEqual(prepare_archives(archives, {}), {"public": {"key": "k", "size": 10}})
