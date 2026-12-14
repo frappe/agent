@@ -150,7 +150,20 @@ class TestObjectVersions(ManifestTestCase):
         self.store(manifest, b"real", version=2)
 
         with tarfile.open(fileobj=io.BytesIO(self.build(manifest))) as tar:
+            # Restored under the user's own file name, never the store's "<sha256>.v2"
+            self.assertEqual(tar.getnames(), [f"./{SITE}/public/files/a.txt"])
             self.assertEqual(tar.extractfile(f"./{SITE}/public/files/a.txt").read(), b"real")
+
+    def test_files_sharing_one_object_keep_their_own_names(self):
+        manifest = self.manifest(
+            [file_entry("files/a.pdf", b"same"), file_entry("files/copy of a.pdf", b"same")]
+        )
+        self.store(manifest, b"same")
+
+        with tarfile.open(fileobj=io.BytesIO(self.build(manifest))) as tar:
+            names = [f"./{SITE}/public/files/a.pdf", f"./{SITE}/public/files/copy of a.pdf"]
+            self.assertEqual(tar.getnames(), names)
+            self.assertEqual([tar.extractfile(name).read() for name in names], [b"same", b"same"])
 
     def test_wrong_version_fails_instead_of_restoring_other_content(self):
         manifest = self.manifest([file_entry("files/a.txt", b"real")])
