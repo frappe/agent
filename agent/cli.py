@@ -168,29 +168,6 @@ def database():
 
 
 @setup.command()
-def site_analytics():
-    from crontab import CronTab
-
-    script_directory = os.path.dirname(__file__)
-    agent_directory = os.path.dirname(os.path.dirname(script_directory))
-    logs_directory = os.path.join(agent_directory, "logs")
-    script = os.path.join(script_directory, "analytics.py")
-    stdout = os.path.join(logs_directory, "analytics.log")
-    stderr = os.path.join(logs_directory, "analytics.error.log")
-
-    cron = CronTab(user=True)
-    command = f"cd {agent_directory} && {sys.executable} {script} 1>> {stdout} 2>> {stderr}"
-
-    if command in str(cron):
-        cron.remove_all(command=command)
-
-    job = cron.new(command=command)
-    job.hour.on(23)
-    job.minute.on(0)
-    cron.write()
-
-
-@setup.command()
 def usage():
     from crontab import CronTab
 
