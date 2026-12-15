@@ -43,10 +43,6 @@ class Site(Base):
         self.config_file = os.path.join(self.directory, "site_config.json")
         self.touched_tables_file = os.path.join(self.directory, "touched_tables.json")
         self.previous_tables_file = os.path.join(self.directory, "previous_tables.json")
-        self.analytics_file = os.path.join(
-            self.directory,
-            "analytics.json",
-        )
 
         if not os.path.isdir(self.directory):
             raise OSError(f"Path {self.directory} is not a directory")
@@ -883,12 +879,6 @@ class Site(Base):
             "usage": self.get_usage(database_only=database_only),
         }
 
-    def fetch_site_analytics(self):
-        if not os.path.exists(self.analytics_file):
-            return {}
-        with open(self.analytics_file) as af:
-            return json.load(af)
-
     def sid(self, user="Administrator"):
         code = f"""from frappe.auth import CookieManager, LoginManager
 try:
@@ -1604,10 +1594,6 @@ print(">>>" + frappe.session.sid + "<<<")
             "private": b2mb(get_size(private_directory, ignore_dirs=["backups"])),
             "backups": b2mb(get_size(backup_directory)),
         }
-
-    def get_analytics(self):
-        analytics = self.bench_execute("execute frappe.utils.get_site_info")["output"]
-        return json.loads(analytics)
 
     def get_database_size(self):
         config = {}
