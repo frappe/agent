@@ -310,6 +310,13 @@ def cleanup_unused_files():
     return {"job": job}
 
 
+@application.route("/server/backup-downloads", methods=["POST"])
+def prepare_backup_download():
+    data = request.json
+    job = Server().prepare_backup_download_job(data["archives"], data["auth"])
+    return {"job": job}
+
+
 @application.route("/server/storage-breakdown", methods=["GET"])
 def get_storage_breakdown():
     output = Server().get_storage_breakdown()
