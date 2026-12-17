@@ -18,6 +18,7 @@ import requests
 
 from agent.base import AgentException, Base
 from agent.database import Database
+from agent.file_pruner import FilePruner
 from agent.job import job, step
 from agent.log_pruner import LogPruner
 from agent.mariadb_client import password_env
@@ -1514,6 +1515,14 @@ print(">>>" + frappe.session.sid + "<<<")
     @step("Prune Logs")
     def prune_logs(self, doctypes: list[str], older_than_days: int):
         return LogPruner(self.db_instance()).prune(doctypes, older_than_days)
+
+    @job("Prune Files")
+    def prune_files_job(self, file_types: list[str], older_than_days: int):
+        return {"deleted": self.prune_files(file_types, older_than_days)}
+
+    @step("Prune Files")
+    def prune_files(self, file_types: list[str], older_than_days: int):
+        return FilePruner(self.directory, self.db_instance()).prune(file_types, older_than_days)
 
     @staticmethod
     def pick_stream_chunk_size(file_size_bytes, total_ram_bytes):
