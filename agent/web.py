@@ -26,6 +26,7 @@ from agent.database_physical_backup import DatabasePhysicalBackup
 from agent.database_physical_restore import DatabasePhysicalRestore
 from agent.database_server import DatabaseServer
 from agent.exceptions import BenchNotExistsException, SiteNotExistsException
+from agent.file_pruner import validate_prune_files_request
 from agent.job import Job as AgentJob
 from agent.job import JobModel, connection
 from agent.log_pruner import validate_prune_request
@@ -732,6 +733,20 @@ def prune_logs(bench, site):
     except ValueError as e:
         return jsonify({"message": str(e)}), 400
     job = Server().benches[bench].sites[site].prune_logs_job(doctypes, older_than_days)
+    return {"job": job}
+
+
+@application.route("/benches/<string:bench>/sites/<string:site>/files/prune", methods=["POST"])
+@validate_bench_and_site
+def prune_files(bench, site):
+    data = request.json or {}
+    file_types = data.get("file_types") or []
+    older_than_days = data.get("older_than_days")
+    try:
+        validate_prune_files_request(file_types, older_than_days)
+    except ValueError as e:
+        return jsonify({"message": str(e)}), 400
+    job = Server().benches[bench].sites[site].prune_files_job(file_types, older_than_days)
     return {"job": job}
 
 
