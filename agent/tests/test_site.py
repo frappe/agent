@@ -10,7 +10,7 @@ import unittest
 import warnings
 from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
@@ -825,3 +825,34 @@ class TestFixGlobalSearch(unittest.TestCase):
         site.rebuild_global_search_step = lambda: calls.append("rebuild")
         Site.fix_global_search.__wrapped__(site)
         self.assertEqual(calls, ["truncate", "rebuild"])
+
+
+class TestGetDatabaseSize(unittest.TestCase):
+    def setUp(self):
+        self.site = Site.__new__(Site)
+        self.site.database = "_a"
+        self.site.host = "127.0.0.1"
+        self.site.db_port = 3306
+        self.site.user = "_a"
+
+    def size(self, *outputs: str) -> int:
+        """Size from get_database_size when the db client returns `outputs` in order."""
+        with patch("agent.site.open", mock_open(read_data='{"db_host": "127.0.0.1"}'), create=True), patch(
+            "agent.site.db_client_cli", return_value="mariadb"
+        ), patch.object(Site, "execute_db_client", side_effect=[{"output": o} for o in outputs]) as client:
+            size = self.site.get_database_size()
+        self.commands = [call.args[0] for call in client.call_args_list]
+        return size
+
+    def test_uses_the_size_from_press_meta(self):
+        self.assertEqual(self.size("4096"), 4096)
+        self.assertEqual(len(self.commands), 1)
+        self.assertIn("press_meta.schema_sizes", self.commands[0])
+
+    def test_falls_back_to_information_schema_when_press_meta_has_no_row(self):
+        # The size job could not measure this database, so its size must not read as 0
+        self.assertEqual(self.size("", "2048"), 2048)
+        self.assertIn("information_schema.tables", self.commands[1])
+
+    def test_reads_zero_only_when_information_schema_has_no_tables_either(self):
+        self.assertEqual(self.size("", ""), 0)

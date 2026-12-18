@@ -26,6 +26,7 @@ from agent.server import Server
 AUDIT_LOG_ROTATED_RE = re.compile(r"^server_audit\.log\.\d+$")
 AUDIT_LOG_STAGED_RE = re.compile(r"^server_audit_\d{14}_\d+\.log$")
 AUDIT_LOG_RECORD_RE = re.compile(r"^\d{8} \d{2}:\d{2}:\d{2},")
+SYSTEM_DATABASES = ("information_schema", "performance_schema", "mysql", "sys", "press_meta")
 
 
 class DatabaseServer(Server):
@@ -141,21 +142,38 @@ WHERE `schema` IN (
         if not success:
             raise Exception(f"Failed to fetch databases: {output}")
 
-        databases = [x[0] for x in output[0].get("output").get("data")]
-        database_sizes = {}
-        for database in databases:
-            if database in ("information_schema", "performance_schema", "mysql", "sys", "press_meta"):
-                continue
+        databases = [x[0] for x in output[0].get("output").get("data") if x[0] not in SYSTEM_DATABASES]
+        database_sizes, errors = self.measure_schema_sizes(databases, io_ops_limit, concurrency)
+        self.save_schema_sizes(db, database_sizes)
 
-            with contextlib.suppress(Exception):
+        # Without this the job reports Success while every site's size stays stale or reads 0
+        if errors and not database_sizes:
+            first = next(iter(errors.items()))
+            raise AgentException(
+                {"output": f"Could not measure any of {len(errors)} databases. {first[0]}: {first[1]}"}
+            )
+        return {"failed": errors} if errors else None
+
+    def measure_schema_sizes(
+        self, databases: list[str], io_ops_limit: int, concurrency: int
+    ) -> tuple[dict[str, int], dict[str, str]]:
+        """Size of each database, and the error for each one that could not be measured."""
+        sizes, errors = {}, {}
+        for database in databases:
+            try:
                 result = calculate_table_usage(
                     database,
                     use_sudo=True,
                     io_ops_limit=io_ops_limit,
                     concurrency=concurrency,
                 )
-                database_sizes[database] = max(0, int(result.data_length + result.index_length))
+            except Exception as e:
+                errors[database] = str(e).strip()
+                continue
+            sizes[database] = max(0, int(result.data_length + result.index_length))
+        return sizes, errors
 
+    def save_schema_sizes(self, db: Database, database_sizes: dict[str, int]):
         query = ""
         for database, size in database_sizes.items():
             query += f"REPLACE INTO press_meta._schema_sizes_internal (`schema`, `size`) VALUES ('{database}', {size});\n"  # noqa: E501
