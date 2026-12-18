@@ -1608,6 +1608,9 @@ print(">>>" + frappe.session.sid + "<<<")
             command = f"{db_client_cli()} -sN -h {self.host} -P {self.db_port} \
                     -u{self.user} -e '{query}'"
             database_size = self.execute_db_client(command).get("output")
+            # No row means the size job never measured this database; 0 would hide that
+            if not (database_size or "").strip():
+                raise Exception("Press Meta has no size for this database")
 
         except Exception:
             # Fallback to old way if press_meta is not available

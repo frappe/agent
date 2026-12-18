@@ -4,6 +4,7 @@ import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from agent.database_server import (
@@ -239,3 +240,61 @@ class TestPurgeBinlog(unittest.TestCase):
         self.assertIn("2 binlogs before mysql-bin.000043 are still on disk", output)
         self.assertIn("from mysql-bin.000041 to mysql-bin.000042", output)
         self.assertIn(f"MariaDB: {self.NOTE}", output)
+
+
+class TestUpdateSchemaSizes(unittest.TestCase):
+    SUDO_ERROR = "Error running mariadb_table_usage: sudo: a terminal is required to read the password"
+
+    def setUp(self):
+        self.server = DatabaseServer.__new__(DatabaseServer)
+
+    def update(self, databases: list[str], sizes: dict):
+        """Run the step where `sizes` maps a database to its size, or to the error measuring it raises."""
+
+        def usage(database, **kwargs):
+            if isinstance(sizes[database], Exception):
+                raise sizes[database]
+            return SimpleNamespace(data_length=sizes[database], index_length=0)
+
+        with patch("agent.database_server.Database") as db, patch(
+            "agent.database_server.calculate_table_usage", side_effect=usage
+        ):
+            self.queries = db.return_value.execute_query
+            self.queries.side_effect = [
+                (True, [{"output": {"data": [[name] for name in databases]}}]),
+                (True, []),
+            ]
+            update = DatabaseServer.update_schema_sizes.__wrapped__
+            return update(self.server, "127.0.0.1", "password", 300, 50)
+
+    def saved(self):
+        return [call.args[0] for call in self.queries.call_args_list[1:]]
+
+    def test_fails_with_the_error_when_no_database_can_be_measured(self):
+        with self.assertRaises(AgentException) as context:
+            error = RuntimeError(self.SUDO_ERROR)
+            self.update(["_a", "_b"], {"_a": error, "_b": error})
+
+        output = context.exception.data["output"]
+        self.assertIn("Could not measure any of 2 databases", output)
+        self.assertIn(f"_a: {self.SUDO_ERROR}", output)
+        self.assertEqual(self.saved(), [])
+
+    def test_saves_the_measured_sizes_and_lists_the_databases_that_failed(self):
+        result = self.update(["_a", "_b"], {"_a": 1024, "_b": RuntimeError(self.SUDO_ERROR)})
+
+        self.assertEqual(result, {"failed": {"_b": self.SUDO_ERROR}})
+        self.assertEqual(len(self.saved()), 1)
+        self.assertIn("('_a', 1024)", self.saved()[0])
+        self.assertNotIn("_b", self.saved()[0])
+
+    def test_skips_system_databases_and_succeeds_when_all_are_measured(self):
+        result = self.update(["mysql", "press_meta", "_a"], {"_a": 2048})
+
+        self.assertIsNone(result)
+        self.assertIn("('_a', 2048)", self.saved()[0])
+        self.assertNotIn("mysql", self.saved()[0])
+
+    def test_succeeds_without_a_query_when_there_are_only_system_databases(self):
+        self.assertIsNone(self.update(["mysql", "sys"], {}))
+        self.assertEqual(self.saved(), [])
