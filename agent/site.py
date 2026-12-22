@@ -29,6 +29,7 @@ from agent.utils import b2mb, compute_file_hash, db_client_cli, db_dump_cli, get
 if TYPE_CHECKING:
     from agent.bench import Bench
 
+READS_KEY = "allow_reads_during_maintenance"
 LIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib")
 
 
@@ -44,6 +45,7 @@ class Site(Base):
         self.config_file = os.path.join(self.directory, "site_config.json")
         self.touched_tables_file = os.path.join(self.directory, "touched_tables.json")
         self.previous_tables_file = os.path.join(self.directory, "previous_tables.json")
+        self.previous_reads_file = os.path.join(self.directory, "previous_reads.json")
 
         if not os.path.isdir(self.directory):
             raise OSError(f"Path {self.directory} is not a directory")
@@ -458,10 +460,34 @@ class Site(Base):
     @step("Restore Site Tables")
     def restore_site_tables(self):
         data = {"tables": {}}
-        for backup_file in os.listdir(self.backup_directory):
-            backup_file_path = os.path.join(self.backup_directory, backup_file)
-            data["tables"][backup_file] = self._load_table_dump(backup_file_path)
+        with self.reads_blocked():
+            for backup_file in os.listdir(self.backup_directory):
+                backup_file_path = os.path.join(self.backup_directory, backup_file)
+                data["tables"][backup_file] = self._load_table_dump(backup_file_path)
         return data
+
+    @contextlib.contextmanager
+    def reads_blocked(self):
+        """Refuse all requests in maintenance mode while tables are restored.
+
+        Frappe v16 serves reads in maintenance mode by default. A slow read locks its
+        tables, and each DROP TABLE of the restore then waits for it.
+        """
+        config = self.get_config(for_update=True)
+        # A killed job never puts the setting back, so its file still has the real one
+        if not os.path.exists(self.previous_reads_file):
+            with open(self.previous_reads_file, "w") as f:
+                json.dump({READS_KEY: config[READS_KEY]} if READS_KEY in config else {}, f)
+        self.set_config({**config, READS_KEY: 0})
+        try:
+            yield
+        finally:
+            with open(self.previous_reads_file) as f:
+                previous = json.load(f)
+            config = self.get_config(for_update=True)
+            config.pop(READS_KEY, None)
+            self.set_config({**config, **previous})
+            os.remove(self.previous_reads_file)
 
     def _load_table_dump(self, backup_file):
         # Put back the rows the table had, even ones its JSON CHECK rejects
@@ -827,12 +853,13 @@ class Site(Base):
 
     def _restore_touched_tables(self):
         data = {"restored": {}}
-        for table in self.tables_to_restore:
-            backup_file = os.path.join(self.backup_directory, f"{table}.sql.gz")
-            if os.path.exists(backup_file):
-                data["restored"][table] = self._load_table_dump(backup_file)
+        with self.reads_blocked():
+            for table in self.tables_to_restore:
+                backup_file = os.path.join(self.backup_directory, f"{table}.sql.gz")
+                if os.path.exists(backup_file):
+                    data["restored"][table] = self._load_table_dump(backup_file)
 
-        dropped_tables = self.drop_new_tables()
+            dropped_tables = self.drop_new_tables()
         data.update(dropped_tables)
         return data
 
