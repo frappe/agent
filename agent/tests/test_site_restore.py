@@ -83,3 +83,64 @@ class TestRestoreSiteTables(unittest.TestCase):
         ):
             self.site._restore_touched_tables()
         self.assertEqual(self._restored_rows(), "ENC-1\t''")
+
+
+class TestReadsBlockedDuringRestore(unittest.TestCase):
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.test_dir)
+        site_directory = os.path.join(self.test_dir, "site.test")
+        os.makedirs(os.path.join(site_directory, ".migrate"))
+        for file, content in {
+            "site_config.json": {"db_name": "db", "db_password": "password", "maintenance_mode": 1},
+            "touched_tables.json": ["tabUser"],
+            ".migrate/tabUser.sql.gz": "",
+        }.items():
+            with open(os.path.join(site_directory, file), "w") as f:
+                json.dump(content, f)
+        bench = SimpleNamespace(
+            sites_directory=self.test_dir,
+            host="127.0.0.1",
+            db_port=3306,
+            server=SimpleNamespace(job_record=None),
+        )
+        self.site = Site("site.test", bench)
+
+        self.setting_during_restore = []
+        for method in ("_load_table_dump", "drop_new_tables"):
+            patcher = patch.object(Site, method, side_effect=self._record_setting)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _record_setting(self, *args):
+        self.setting_during_restore.append(self.site.config.get("allow_reads_during_maintenance"))
+        return {}
+
+    def _set_reads(self, value):
+        self.site.set_config({**self.site.config, "allow_reads_during_maintenance": value})
+
+    def test_recovery_blocks_reads_and_then_goes_back_to_the_default(self):
+        self.site._restore_touched_tables()
+        self.assertEqual(self.setting_during_restore, [0, 0])
+        self.assertNotIn("allow_reads_during_maintenance", self.site.config)
+        self.assertEqual(self.site.config["maintenance_mode"], 1)
+
+    def test_restore_tables_blocks_reads_and_then_puts_the_setting_of_the_site_back(self):
+        self._set_reads(1)
+        Site.restore_site_tables.__wrapped__(self.site)
+        self.assertEqual(self.setting_during_restore, [0])
+        self.assertEqual(self.site.config["allow_reads_during_maintenance"], 1)
+
+    def test_failed_restore_puts_the_setting_back(self):
+        with patch.object(Site, "_load_table_dump", side_effect=ValueError), self.assertRaises(ValueError):
+            self.site._restore_touched_tables()
+        self.assertNotIn("allow_reads_during_maintenance", self.site.config)
+
+    def test_restore_after_a_killed_job_puts_the_original_setting_back(self):
+        # What a job killed in the middle of the restore leaves behind
+        self._set_reads(0)
+        with open(self.site.previous_reads_file, "w") as f:
+            json.dump({"allow_reads_during_maintenance": 1}, f)
+
+        Site.restore_site_tables.__wrapped__(self.site)
+        self.assertEqual(self.site.config["allow_reads_during_maintenance"], 1)
