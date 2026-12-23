@@ -190,10 +190,11 @@ def record_job_container(job_id, container: str):
 def kill_container_processes(job_id):
     """Kill what the job still runs inside bench containers.
 
-    Stopping a job kills the work horse and its `docker exec` clients, but Docker
-    does not kill an exec'd process when its client dies. So a stopped migrate
-    keeps running in the container. docker_execute puts the job id in the
-    environment of each command, and every child process inherits it.
+    Stopping a job, or its timeout, kills the work horse and its `docker exec`
+    clients, but Docker does not kill an exec'd process when its client dies. So
+    the migrate keeps running in the container, with its database locks.
+    docker_execute puts the job id in the environment of each command, and every
+    child process inherits it.
     """
     # -z -x: match one whole NUL-separated variable, so job 12 does not match job 123
     find = f"grep -lsxz {JOB_ID_VARIABLE}={job_id} /proc/[0-9]*/environ | cut -d/ -f3"

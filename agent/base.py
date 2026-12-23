@@ -15,9 +15,10 @@ from typing import TYPE_CHECKING
 
 import filelock
 import redis
+from rq.timeouts import JobTimeoutException
 
 from agent.exceptions import AgentException
-from agent.job import connection
+from agent.job import connection, kill_container_processes
 from agent.redact import redact_command, redact_text
 from agent.utils import get_execution_result
 
@@ -84,6 +85,7 @@ class Base:
         self.data = get_execution_result(redact_command(command), directory, start)
         self.log()
         output = ""
+        returncode = None
         try:
             output, returncode = self.run_subprocess(
                 command,
@@ -150,7 +152,14 @@ class Base:
             if input:
                 process._stdin_write(input.encode())
 
-            output = self.parse_output(process)
+            try:
+                output = self.parse_output(process)
+            except JobTimeoutException:
+                # Leaving this block waits for the process, and RQ kills the job 60s later.
+                # A command in a container outlives that kill, so end it here.
+                if hasattr(self.job_record, "model"):
+                    kill_container_processes(self.job_record.model.id)
+                raise
             returncode = process.poll() or 0
             # This is equivalent of check=True
             # Raise an exception if the process returns a non-zero return code
