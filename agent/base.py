@@ -158,13 +158,14 @@ class Base:
 
             try:
                 output = self.parse_output(process)
+                # The output can end before the process does, and poll() then has no exit code
+                returncode = process.wait()
             except JobTimeoutException:
                 # Leaving this block waits for the process, and RQ kills the job 60s later.
                 # A command in a container outlives that kill, so end it here.
                 if hasattr(self.job_record, "model"):
                     kill_container_processes(self.job_record.model.id)
                 raise
-            returncode = process.poll() or 0
             # This is equivalent of check=True
             # Raise an exception if the process returns a non-zero return code
             if non_zero_throw and returncode:
