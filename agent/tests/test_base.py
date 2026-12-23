@@ -78,6 +78,18 @@ class TestExecuteKeepsPasswordsOutOfJobData(unittest.TestCase):
         self.assertNotIn("fake-admin", "".join(str(call) for call in printed.call_args_list))
 
 
+class TestExecuteExitCode(unittest.TestCase):
+    def test_command_that_closes_its_output_before_it_fails_is_a_failure(self):
+        base = Base()
+        base.update_redis = MagicMock()
+
+        with patch("builtins.print"), self.assertRaises(AgentException) as raised:
+            base.execute(["sh", "-c", "echo bad; exec >&- 2>&-; sleep 0.2; exit 3"], directory="/tmp")
+
+        self.assertEqual(raised.exception.data["returncode"], 3)
+        self.assertEqual(raised.exception.data["output"], "bad")
+
+
 class TestThrottle(unittest.TestCase):
     def test_object_holding_a_throttle_can_be_pickled_for_rq(self):
         base = Base()

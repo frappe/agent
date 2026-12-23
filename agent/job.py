@@ -25,6 +25,7 @@ from redis import Redis
 from rq import Queue, get_current_job
 from rq.command import send_stop_job_command
 from rq.job import Job as RQJob
+from rq.timeouts import JobTimeoutException
 
 from agent.callbacks import callback
 from agent.redact import redact_call_arguments
@@ -190,10 +191,11 @@ def record_job_container(job_id, container: str):
 def kill_container_processes(job_id):
     """Kill what the job still runs inside bench containers.
 
-    Stopping a job kills the work horse and its `docker exec` clients, but Docker
-    does not kill an exec'd process when its client dies. So a stopped migrate
-    keeps running in the container. docker_execute puts the job id in the
-    environment of each command, and every child process inherits it.
+    Stopping a job, or its timeout, kills the work horse and its `docker exec`
+    clients, but Docker does not kill an exec'd process when its client dies. So
+    the migrate keeps running in the container, with its database locks.
+    docker_execute puts the job id in the environment of each command, and every
+    child process inherits it.
     """
     # -z -x: match one whole NUL-separated variable, so job 12 does not match job 123
     find = f"grep -lsxz {JOB_ID_VARIABLE}={job_id} /proc/[0-9]*/environ | cut -d/ -f3"
@@ -209,6 +211,14 @@ def kill_container_processes(job_id):
             )
 
 
+def failure_data(exception: Exception) -> dict:
+    data = {"traceback": "".join(traceback.format_exc())}
+    # Base.execute puts the output of the timed out command on the exception
+    if isinstance(exception, JobTimeoutException) and hasattr(exception, "output"):
+        data["output"] = exception.output
+    return data
+
+
 def step(name):
     @wrapt.decorator
     def wrapper(wrapped, instance: Base, args, kwargs):
@@ -221,7 +231,7 @@ def step(name):
             instance.step_record.failure(e.data)
             raise e
         except Exception as e:
-            instance.step_record.failure({"traceback": "".join(traceback.format_exc())})
+            instance.step_record.failure(failure_data(e))
             raise e
         else:
             instance.step_record.success(result)
@@ -319,7 +329,7 @@ def job(name: str, priority="default", timeout=None, on_success=None, on_failure
                 instance.job_record.failure(e.data)
                 raise e
             except Exception as e:
-                instance.job_record.failure({"traceback": "".join(traceback.format_exc())})
+                instance.job_record.failure(failure_data(e))
                 raise e
             else:
                 instance.job_record.success(result)
