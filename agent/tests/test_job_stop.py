@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from rq.timeouts import JobTimeoutException
+from rq.timeouts import JobTimeoutException, UnixSignalDeathPenalty
 
 from agent import job
 from agent.bench import Bench
@@ -74,6 +74,26 @@ class TestStoppedJobKillsContainerProcesses(unittest.TestCase):
 
         kill.assert_called_once_with(12)
         self.assertEqual(processes[0].returncode, 0)
+
+    def test_timeout_keeps_what_the_command_printed(self):
+        # The lines come faster than the publish interval, and the last one has no newline
+        command = "echo Migrating; echo Patch 1; printf 'Patch 2'; exec sleep 2"
+        published = []
+        self.bench.step_record = step_record = Mock()
+
+        with patch.object(
+            Bench, "update_redis", autospec=True, side_effect=lambda bench: published.append(dict(bench.data))
+        ), patch("agent.base.kill_container_processes"), self.assertRaises(
+            JobTimeoutException
+        ), UnixSignalDeathPenalty(1, JobTimeoutException):
+            job.step("Migrate Site")(Bench.execute).__get__(self.bench, Bench)(command)
+
+        output = "Migrating\nPatch 1\nPatch 2"
+        self.assertEqual(published[-1]["output"], output)
+        # Press reads the output of an ended step from the step's own data
+        failure = step_record.failure.call_args.args[0]
+        self.assertEqual(failure["output"], output)
+        self.assertIn("JobTimeoutException", failure["traceback"])
 
 
 if __name__ == "__main__":

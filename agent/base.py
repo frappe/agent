@@ -101,6 +101,10 @@ class Base:
                 }
             )
             raise AgentException(self.data) from e
+        except JobTimeoutException as e:
+            # What the command printed before the timeout can show where it hung
+            output = e.output = self.data["output"]
+            raise
         else:
             self.data.update({"status": "Success"})
         finally:
@@ -167,36 +171,46 @@ class Base:
         if not process.stdout:
             return ""
 
-        line = b""
         lines = []
+        try:
+            self.read_lines(process, lines)
+        except JobTimeoutException:
+            # Only keep it here: the caller must first kill the command, and publishing can fail
+            self.data["output"] = "\n".join(lines)
+            raise
+        self.publish_lines(lines)
+        return "\n".join(lines)
+
+    def read_lines(self, process, lines: list[str]):
+        """Append to `lines`, so the caller has them when a timeout ends the read."""
+        line = b""
         prev_char = None
         # Each publish rewrites the whole output in Redis and its AOF
         publish_lines = Throttle(self.publish_lines, PUBLISH_INTERVAL_SECONDS)
         # This is equivalent of remove_crs
         # Make sure output matches what'll be shown in the terminal
         # This won't work for top, htop etc, but good enough to handle progress bars
-        for char in iter(partial(process.stdout.read, 1), b""):
-            if char == b"" and process.poll() is not None:
-                break
-            if char == b"\r":
+        try:
+            for char in iter(partial(process.stdout.read, 1), b""):
+                if char == b"" and process.poll() is not None:
+                    break
+                if char == b"\r":
+                    prev_char = char
+                    continue  # Ignore carriage return; handled in next iteration
+                if char == b"\n":
+                    lines.append(line.decode(errors="replace"))
+                    line = b""
+                    publish_lines(lines)
+                elif prev_char == b"\r":
+                    publish_lines([*lines, line.decode(errors="replace")])
+                    line = b""
+                    line += char
+                else:
+                    line += char
                 prev_char = char
-                continue  # Ignore carriage return; handled in next iteration
-            if char == b"\n":
+        finally:
+            if line:
                 lines.append(line.decode(errors="replace"))
-                line = b""
-                publish_lines(lines)
-            elif prev_char == b"\r":
-                publish_lines([*lines, line.decode(errors="replace")])
-                line = b""
-                line += char
-            else:
-                line += char
-            prev_char = char
-
-        if line:
-            lines.append(line.decode(errors="replace"))
-        self.publish_lines(lines)
-        return "\n".join(lines)
 
     def publish_lines(self, lines: list[str]):
         output = "\n".join(lines)

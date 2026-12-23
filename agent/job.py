@@ -25,6 +25,7 @@ from redis import Redis
 from rq import Queue, get_current_job
 from rq.command import send_stop_job_command
 from rq.job import Job as RQJob
+from rq.timeouts import JobTimeoutException
 
 from agent.callbacks import callback
 from agent.redact import redact_call_arguments
@@ -210,6 +211,14 @@ def kill_container_processes(job_id):
             )
 
 
+def failure_data(exception: Exception) -> dict:
+    data = {"traceback": "".join(traceback.format_exc())}
+    # Base.execute puts the output of the timed out command on the exception
+    if isinstance(exception, JobTimeoutException) and hasattr(exception, "output"):
+        data["output"] = exception.output
+    return data
+
+
 def step(name):
     @wrapt.decorator
     def wrapper(wrapped, instance: Base, args, kwargs):
@@ -222,7 +231,7 @@ def step(name):
             instance.step_record.failure(e.data)
             raise e
         except Exception as e:
-            instance.step_record.failure({"traceback": "".join(traceback.format_exc())})
+            instance.step_record.failure(failure_data(e))
             raise e
         else:
             instance.step_record.success(result)
@@ -320,7 +329,7 @@ def job(name: str, priority="default", timeout=None, on_success=None, on_failure
                 instance.job_record.failure(e.data)
                 raise e
             except Exception as e:
-                instance.job_record.failure({"traceback": "".join(traceback.format_exc())})
+                instance.job_record.failure(failure_data(e))
                 raise e
             else:
                 instance.job_record.success(result)
