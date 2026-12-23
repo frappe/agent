@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from rq.timeouts import JobTimeoutException
+
 from agent import job
 from agent.bench import Bench
 from agent.server import Server
@@ -54,6 +56,24 @@ class TestStoppedJobKillsContainerProcesses(unittest.TestCase):
         self.assertEqual(command[:6], ["docker", "exec", "--privileged", "-u", "root", BENCH_NAME])
         self.assertIn("grep -lsxz AGENT_JOB_ID=12 ", command[-1])
         self.assertIn("kill -9", command[-1])
+
+    def test_timeout_kills_container_processes_before_waiting_for_the_command(self):
+        killed = os.path.join(self.directory, "killed")
+        # Stands in for `docker exec`: it ends when the container process dies, or gives up with 1
+        command = f"for _ in $(seq 100); do [ -e {killed} ] && exit 0; sleep 0.05; done; exit 1"
+        processes = []
+
+        def time_out(process):
+            processes.append(process)
+            raise JobTimeoutException
+
+        with patch.object(Bench, "log"), patch.object(Bench, "parse_output", side_effect=time_out), patch(
+            "agent.base.kill_container_processes", side_effect=lambda _: open(killed, "w").close()
+        ) as kill, self.assertRaises(JobTimeoutException):
+            self.bench.execute(command)
+
+        kill.assert_called_once_with(12)
+        self.assertEqual(processes[0].returncode, 0)
 
 
 if __name__ == "__main__":
