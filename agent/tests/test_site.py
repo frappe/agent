@@ -825,3 +825,56 @@ class TestFixGlobalSearch(unittest.TestCase):
         site.rebuild_global_search_step = lambda: calls.append("rebuild")
         Site.fix_global_search.__wrapped__(site)
         self.assertEqual(calls, ["truncate", "rebuild"])
+
+
+class TestQueuedJobs(unittest.TestCase):
+    def _site(self, output):
+        site = Site.__new__(Site)
+        site.name = "example.com"
+        site.commands = []
+
+        def bench_execute(command, input=None):
+            site.commands.append(command)
+            if isinstance(output, Exception):
+                raise output
+            return {"output": output}
+
+        site.bench_execute = bench_execute
+        return site
+
+    def test_counts_jobs_of_the_site(self):
+        jobs = ["app.tasks.sync", "frappe.email.queue.flush", "app.tasks.sync"]
+        site = self._site(f"Some warning\n{json.dumps({'example.com': jobs})}")
+        self.assertEqual(site.get_queued_jobs(), {"app.tasks.sync": 2, "frappe.email.queue.flush": 1})
+        self.assertIn("frappe.utils.background_jobs.get_jobs", site.commands[0])
+        self.assertIn('"key": "job_name"', site.commands[0])
+
+    def test_no_jobs_when_execute_prints_nothing(self):
+        self.assertEqual(self._site("").get_queued_jobs(), {})
+        self.assertEqual(self._site("").describe_queued_jobs(), "")
+
+    def test_describe_names_the_jobs(self):
+        site = self._site('{"example.com": ["app.tasks.sync"]}')
+        self.assertEqual(site.describe_queued_jobs(), ' Queued jobs: {"app.tasks.sync": 1}')
+
+    def test_describe_hides_listing_errors(self):
+        self.assertEqual(self._site(RuntimeError("redis down")).describe_queued_jobs(), "")
+
+    def test_wait_timeout_error_names_the_jobs(self):
+        site = self._site('{"example.com": ["app.tasks.sync"]}')
+        site.bench_execute_ready = site.bench_execute
+
+        def bench_execute(command, input=None):
+            if command == "ready-for-migration":
+                raise AgentException({"output": "NOT READY for migration"})
+            return site.bench_execute_ready(command)
+
+        site.bench_execute = bench_execute
+        clock = iter([0, 0, 301])
+        time_patch = patch("agent.site.time.time", lambda: next(clock))
+        with time_patch, patch("agent.site.time.sleep"), self.assertRaises(Exception) as ctx:
+            Site.wait_till_ready.__wrapped__(site)
+
+        message = str(ctx.exception)
+        self.assertIn("Site might have lot of jobs in queue.", message)
+        self.assertIn('Queued jobs: {"app.tasks.sync": 1}', message)
