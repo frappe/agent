@@ -10,16 +10,16 @@ import tempfile
 import time
 import warnings
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from subprocess import Popen
 from typing import TYPE_CHECKING, Dict, List, TypedDict
 
 import docker
 import jinja2
+import requests
 import semantic_version as sv
 
-from agent.base import Base
+from agent.base import PUBLISH_INTERVAL_SECONDS, Base, Throttle
 from agent.build_utils.validations import check_python_syntax, get_package_manager_files
 from agent.exceptions import AgentException, RegistryDownException
 from agent.job import Job, Step, job, step
@@ -27,6 +27,8 @@ from agent.utils import is_registry_healthy
 
 if TYPE_CHECKING:
     from typing import Literal
+
+    from docker.models.containers import Container
 
     from agent.build_utils.validations import PackageManagers
 
@@ -120,6 +122,7 @@ class ContextManager(Base, JobMixin):
     )
     deploy_candidate_params: dict = field(default_factory=dict)
     ssh_keys: dict | None = None
+    asset_store: list[dict] = field(default_factory=list)
 
     def __post_init__(self):
         super().__init__()
@@ -147,7 +150,13 @@ class ContextManager(Base, JobMixin):
 
     def _copy_build_config_files(self):
         """Copy generic build config files to the build context"""
-        for filename in ["common_site_config.json", "supervisord.conf", ".vimrc"]:
+        for filename in [
+            "common_site_config.json",
+            "supervisord.conf",
+            ".vimrc",
+            "get_cached_app.py",
+            "run_hooks.py",
+        ]:
             shutil.copy(os.path.join(self.build_config_path, filename), self.build_directory)
 
         shutil.copytree(
@@ -177,6 +186,23 @@ class ContextManager(Base, JobMixin):
 
         if self.ssh_keys:
             self._write_ssh_key_files(dest_folder)
+
+    def _add_stored_assets(self):
+        """Download the apps' stored assets into the build context, so the build never needs the store."""
+        for app_info in self.clone_instructions:
+            os.makedirs(os.path.join(self.build_directory, "stored_assets", app_info["app"]), exist_ok=True)
+
+        for asset in self.asset_store:
+            if not asset.get("download_url"):
+                continue
+
+            path = os.path.join(self.build_directory, "stored_assets", asset["app"], "assets.tar.gz")
+            try:
+                download_file(asset["download_url"], path)
+            except (requests.RequestException, OSError):
+                # The build then builds these assets itself
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(path)
 
     def _write_ssh_key_files(self, config_dir: str):
         ssh_dir = os.path.join(config_dir, "ssh")
@@ -257,14 +283,17 @@ class ContextManager(Base, JobMixin):
         packages = []
         for app in pmf:
             pyproject = pmf[app]["pyproject"] or {}
-            deps = pyproject.get("deploy", {}).get("dependencies", {})
-            pkgs = deps.get("apt", {}).get("packages", [])
+            # Legacy key, not valid per PEP 518 (only [tool.*] is open to tools)
+            legacy_pkgs = (
+                pyproject.get("deploy", {}).get("dependencies", {}).get("apt", {}).get("packages", [])
+            )
+            tool_pkgs = pyproject.get("tool", {}).get("frappe-cloud", {}).get("apt-dependencies", [])
 
-            for p in pkgs:
+            for p in [*legacy_pkgs, *tool_pkgs]:
                 p = p.strip()
                 packages.append(p)
 
-        return packages
+        return list(dict.fromkeys(packages))
 
     def _inject_additional_packages(self, packages: list[str]):
         """This hack simply injects the additional packages discovered post cloning"""
@@ -312,6 +341,7 @@ class ContextManager(Base, JobMixin):
 
         self._copy_build_config_files()
         self._generate_build_config_files()
+        self._add_stored_assets()
 
         with open(os.path.join(self.build_directory, "Dockerfile"), "w") as dockerfile:
             dockerfile.write(self.dockerfile)
@@ -434,11 +464,11 @@ class ValidationManager(Base, JobMixin):
             if (pypr := pm["pyproject"]) is None:
                 continue
 
-            frappe_deps = pypr.get("tool", {}).get("bench", {}).get("frappe-dependencies")
-            if not frappe_deps:
-                continue
-
-            self._check_frappe_dependencies(app, frappe_deps)
+            # An optional app is held to its range only when the bench has it.
+            bench_table = pypr.get("tool", {}).get("bench", {})
+            for table in ("frappe-dependencies", "optional-frappe-dependencies"):
+                if frappe_deps := bench_table.get(table):
+                    self._check_frappe_dependencies(app, frappe_deps)
 
     def _check_frappe_dependencies(self, app: str, frappe_deps: dict[str, str]):
         for dep_app, expected in frappe_deps.items():
@@ -531,6 +561,7 @@ class ImageBuilder(Base, JobMixin):
         build_name: str,
         deploy_candidate_params: dict,
         ssh_keys: dict | None = None,
+        asset_store: list[dict] | None = None,
     ) -> None:
         super().__init__()
 
@@ -552,6 +583,7 @@ class ImageBuilder(Base, JobMixin):
             deploy_candidate_params=deploy_candidate_params,
             platform=platform,
             ssh_keys=ssh_keys,
+            asset_store=asset_store or [],
             _job_context=self._job_context,
         )
         self.build_directory = self.context_manager.build_directory
@@ -563,10 +595,11 @@ class ImageBuilder(Base, JobMixin):
 
         self.no_cache = no_cache
         self.no_push = no_push
-        self.last_published = datetime.now()
+        self.publish_output = Throttle(self.publish_data, PUBLISH_INTERVAL_SECONDS)
         self.build_failed = False
         self.build_token = build_token
         self.secret_path = None
+        self.asset_store = asset_store or []
 
         cwd = os.getcwd()
         self.config_file = os.path.join(cwd, "config.json")
@@ -602,9 +635,45 @@ class ImageBuilder(Base, JobMixin):
 
     def _build_and_push(self, context_tar_filepath: str):
         self._build_image(context_tar_filepath=context_tar_filepath)
-        if not self.build_failed and not self.no_push:
+        if self.build_failed:
+            return self.data
+
+        if not self.no_push:
             self._push_docker_image()
+        self._upload_built_assets()
         return self.data
+
+    def _upload_built_assets(self):
+        """Upload the assets this build made from the finished image, never from inside the build."""
+        uploads = [asset for asset in self.asset_store if asset.get("upload_url")]
+        if not uploads:
+            return
+
+        try:
+            client = docker.from_env(timeout=5 * 60)
+            container = client.containers.create(self._get_image_name(), command="true")
+        except docker.errors.DockerException as e:
+            self.data["asset_store"] = {"error": str(e)}
+            return
+
+        results = {}
+        try:
+            for asset in uploads:
+                try:
+                    upload_app_assets(container, asset["app"], asset["upload_url"])
+                    results[asset["app"]] = "Uploaded"
+                except (
+                    docker.errors.DockerException,
+                    requests.RequestException,
+                    OSError,
+                    tarfile.TarError,
+                ) as e:
+                    results[asset["app"]] = f"Failed: {e}"
+        finally:
+            with contextlib.suppress(docker.errors.DockerException):
+                container.remove(force=True)
+
+        self.data["asset_store"] = results
 
     @step("Build Image")
     def _build_image(self, context_tar_filepath: str):
@@ -657,8 +726,8 @@ class ImageBuilder(Base, JobMixin):
     def _publish_docker_build_output(self, result):
         for line in result:
             self.output["build"].append(line)
-            self._publish_throttled_output(False)
-        self._publish_throttled_output(True)
+            self.publish_output(self.output)
+        self.publish_data(self.output)
 
     def _wait_for_registry_recovery(self):
         """Wait for registry to recover after restart"""
@@ -689,13 +758,13 @@ class ImageBuilder(Base, JobMixin):
 
             except RegistryDownException as e:
                 if attempt == max_retries - 1:
-                    self._publish_throttled_output(True)
+                    self.publish_data(self.output)
                     raise Exception("Failed to push image after multiple attempts") from e
 
                 self._wait_for_registry_recovery()
 
             except Exception:
-                self._publish_throttled_output(True)
+                self.publish_data(self.output)
                 raise
 
         return None
@@ -714,19 +783,7 @@ class ImageBuilder(Base, JobMixin):
             auth_config=auth_config,
         ):
             self.output["push"].append(line)
-            self._publish_throttled_output(False)
-
-    def _publish_throttled_output(self, flush: bool):
-        if flush:
-            self.publish_data(self.output)
-            return
-
-        now = datetime.now()
-        if (now - self.last_published).total_seconds() <= 1:
-            return
-
-        self.last_published = now
-        self.publish_data(self.output)
+            self.publish_output(self.output)
 
     def _get_image_name(self):
         return f"{self.image_repository}:{self.image_tag}"
@@ -753,7 +810,7 @@ class ImageBuilder(Base, JobMixin):
         input_file.close()
 
         return_code = process.wait()
-        self._publish_throttled_output(True)
+        self.publish_data(self.output)
 
         self.build_failed = return_code != 0
         self.data.update({"build_failed": self.build_failed})
@@ -793,7 +850,7 @@ class PatchImageBuilder(Base, JobMixin):
         self.patch_build_app_instructions = patch_build_app_instructions
         self.container_name = f"patch-build-{build_name}"
         self.output: Output = {"build": [], "push": []}
-        self.last_published = datetime.now()
+        self.publish_output = Throttle(self.publish_data, PUBLISH_INTERVAL_SECONDS)
 
     def _get_image_name(self) -> str:
         return f"{self.image_repository}:{self.image_tag}"
@@ -814,10 +871,8 @@ class PatchImageBuilder(Base, JobMixin):
     def _start_base_container(self):
         """Docker login and pull base image"""
         self.execute(
-            f"docker login "
-            f"-u {self.registry['username']} "
-            f"-p {self.registry['password']} "
-            f"{self.registry['url']}"
+            f"docker login -u {self.registry['username']} --password-stdin {self.registry['url']}",
+            input=self.registry["password"],
         )
         self.execute(f"docker pull {self.base_image}")
         self.execute(f"docker run -d --name {self.container_name} {self.base_image} tail -f /dev/null")
@@ -826,7 +881,7 @@ class PatchImageBuilder(Base, JobMixin):
     def _pull_app_updates(self):
         for patch_build_app_info in self.patch_build_app_instructions:
             self._pull_app(patch_build_app_info)
-        self._publish_throttled_output(True)
+        self.publish_data(self.output)
         return self.output["build"]
 
     def _pull_app(self, patch_build_app_info: PatchBuildAppInfo):
@@ -875,20 +930,8 @@ class PatchImageBuilder(Base, JobMixin):
         output = result.get("output", "") if isinstance(result, dict) else ""
         if publish:
             self.output["build"].append(output)
-            self._publish_throttled_output(False)
+            self.publish_output(self.output)
         return output
-
-    def _publish_throttled_output(self, flush: bool) -> None:
-        if flush:
-            self.publish_data(self.output)
-            return
-
-        now = datetime.now()
-        if (now - self.last_published).total_seconds() <= 1:
-            return
-
-        self.last_published = now
-        self.publish_data(self.output)
 
     @step("Commit Image")
     def _commit_patch_image(self):
@@ -913,14 +956,46 @@ class PatchImageBuilder(Base, JobMixin):
             auth_config=auth_config,
         ):
             self.output["push"].append(line)
-            self._publish_throttled_output(False)
+            self.publish_output(self.output)
 
-        self._publish_throttled_output(True)
+        self.publish_data(self.output)
         return self.output["push"]
 
     def _cleanup_container(self):
         with contextlib.suppress(Exception):
             self.execute(f"docker rm -f {self.container_name}")
+
+
+IMAGE_BENCH_PATH = "/home/frappe/frappe-bench"
+
+
+def download_file(url: str, path: str) -> None:
+    with requests.get(url, stream=True, timeout=60) as response:
+        response.raise_for_status()
+        with open(path, "wb") as f:
+            for chunk in response.iter_content(chunk_size=1024 * 1024):
+                f.write(chunk)
+
+
+def upload_app_assets(container: Container, app: str, upload_url: str) -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        # get_archive wraps the file in an (uncompressed) tar, so unwrap it first.
+        outer = os.path.join(directory, "outer.tar")
+        stream, _ = container.get_archive(f"/home/frappe/added_files_{app}.tar.gz")
+        with open(outer, "wb") as f:
+            for chunk in stream:
+                f.write(chunk)
+
+        tarball = os.path.join(directory, "assets.tar.gz")
+        with tarfile.open(outer) as tar, open(tarball, "wb") as dst:
+            shutil.copyfileobj(tar.extractfile(tar.getmembers()[0]), dst)
+
+        with tarfile.open(tarball, "r:gz") as tar:
+            if tar.next() is None:
+                return  # nothing changed
+
+        with open(tarball, "rb") as f:
+            requests.put(upload_url, data=f, timeout=600).raise_for_status()
 
 
 def get_clone_directory():

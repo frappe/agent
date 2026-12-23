@@ -97,3 +97,52 @@ class TestServerNginxAccess(unittest.TestCase):
         config = self.server.config
         self.assertEqual(config["ip_accept"], ["183.82.5.84/32"])
         self.assertEqual(config["proxy_ip"], "10.3.1.0/24")
+
+
+class TestDockerLogin(unittest.TestCase):
+    def test_registry_password_goes_through_stdin_not_the_command(self):
+        server = Server.__new__(Server)
+        registry = {"url": "registry.test", "username": "bot", "password": "fake-registry-password"}
+
+        with patch.object(Server, "execute") as execute:
+            server.docker_login(registry)
+
+        command = execute.call_args.args[0]
+        self.assertEqual(command, "docker login -u bot --password-stdin registry.test")
+        self.assertEqual(execute.call_args.kwargs["input"], "fake-registry-password")
+
+
+class TestReclaimableSize(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        self.benches_directory = os.path.join(self.directory, "benches")
+        os.makedirs(self.benches_directory)
+        with open(os.path.join(self.directory, "config.json"), "w") as f:
+            json.dump(
+                {
+                    "name": "f1-mumbai.frappe.cloud",
+                    "benches_directory": self.benches_directory,
+                    "nginx_directory": os.path.join(self.directory, "nginx"),
+                },
+                f,
+            )
+        self.server = Server(self.directory)
+
+    def tearDown(self):
+        shutil.rmtree(self.directory)
+
+    @patch.object(Server, "unused_image_size", return_value=[])
+    def test_a_server_without_archived_benches_has_nothing_archived(self, _):
+        # Server Cleanup failed with "could not convert string to float" from the du error
+        self.assertFalse(os.path.exists(self.server.archived_directory))
+
+        self.assertEqual(self.server.get_reclaimable_size()["archived"], "0.0GB")
+
+    @patch.object(Server, "unused_image_size", return_value=[])
+    def test_counts_the_archived_benches(self, _):
+        bench = os.path.join(self.server.archived_directory, "bench-0001")
+        os.makedirs(bench)
+        with open(os.path.join(bench, "file"), "wb") as f:
+            f.write(b"0" * (1024**3 // 50))
+
+        self.assertNotEqual(self.server.get_reclaimable_size()["archived"], "0.0GB")

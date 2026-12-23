@@ -12,6 +12,7 @@ import requests
 from agent.database import CustomPeeweeDB
 from agent.database_server import DatabaseServer
 from agent.job import job, step
+from agent.mariadb_client import password_env
 from agent.utils import compute_file_hash, db_dump_cli, decode_mariadb_filename
 
 
@@ -60,20 +61,23 @@ class DatabasePhysicalBackup(DatabaseServer):
     @job("Physical Backup Database", priority="low")
     def create_backup_job(self):
         self.remove_backups_metadata()
-        self.fetch_table_info()
-        self.flush_tables()
-        self.flush_changes_to_disk()
-        self.validate_exportable_files()
-        self.export_table_schemas()
-        self.collect_files_metadata()
-        self.store_backup_metadata()
-        self.create_snapshot()  # Blocking call
-        self.unlock_all_tables()
-        self.remove_backups_metadata()
+        try:
+            self.fetch_table_info()
+            self.flush_tables()
+            self.flush_changes_to_disk()
+            self.validate_exportable_files()
+            self.export_table_schemas()
+            self.collect_files_metadata()
+            self.store_backup_metadata()
+            self.create_snapshot()  # Blocking call
+            self.unlock_all_tables()
+        finally:
+            # A metadata file left in the database directory makes DROP DATABASE fail
+            self.remove_backups_metadata()
 
     def remove_backups_metadata(self):
-        with contextlib.suppress(Exception):
-            for db_name in self.databases:
+        for db_name in self.databases:
+            with contextlib.suppress(Exception):
                 os.remove(get_path_of_physical_backup_metadata(self._db_base_path, db_name))
 
     @step("Fetch Database Tables Information")
@@ -282,12 +286,12 @@ class DatabasePhysicalBackup(DatabaseServer):
             db_dump_cli(),
             "-u",
             self._db_user,
-            "-p" + self._db_password,
             "--no-data",
             db_name,
         ]
         try:
-            output = subprocess.check_output(command)
+            with password_env(self._db_password) as env:
+                output = subprocess.check_output(command, env={**os.environ, **env})
         except subprocess.CalledProcessError as e:
             raise DatabaseSchemaExportError(e.output)
 

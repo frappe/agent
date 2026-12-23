@@ -16,8 +16,10 @@ from rq.exceptions import NoSuchJobError
 from rq.job import Job as RQJob
 from rq.job import JobStatus
 
+from agent import code_reader
 from agent.backup_log import InvalidRange, parse_range
 from agent.base import AgentException
+from agent.build_capacity import get_build_capacity
 from agent.builder import ImageBuilder
 from agent.database import JSONEncoderForSQLQueryResult
 from agent.database_physical_backup import DatabasePhysicalBackup
@@ -26,6 +28,7 @@ from agent.database_server import DatabaseServer
 from agent.exceptions import BenchNotExistsException, SiteNotExistsException
 from agent.job import Job as AgentJob
 from agent.job import JobModel, connection
+from agent.log_pruner import validate_prune_request
 from agent.minio import Minio
 from agent.monitor import Monitor
 from agent.nginx_reload_manager import NginxReloadManager
@@ -203,9 +206,15 @@ def build_image():
         build_name=data.get("deploy_candidate_build"),
         deploy_candidate_params=data.get("deploy_candidate_params"),
         ssh_keys=data.get("ssh_keys"),
+        asset_store=data.get("asset_store"),
     )
     job = image_builder.run_remote_builder()
     return {"job": job}
+
+
+@application.route("/builder/capacity", methods=["POST"])
+def build_capacity():
+    return get_build_capacity(request.json)
 
 
 @application.route("/server")
@@ -397,12 +406,6 @@ def fetch_sites_info(bench):
     data = request.json
     since = data.get("since") if data else None
     return Server().benches[bench].fetch_sites_info(since=since)
-
-
-@application.route("/benches/<string:bench>/analytics", methods=["GET"])
-@validate_bench
-def fetch_sites_analytics(bench):
-    return Server().benches[bench].fetch_sites_analytics()
 
 
 @application.route("/benches/<string:bench>/sites")
@@ -660,6 +663,26 @@ def optimize_tables(bench, site):
     return {"job": job}
 
 
+@application.route("/benches/<string:bench>/sites/<string:site>/logs/prunable", methods=["GET"])
+@validate_bench_and_site
+def fetch_prunable_logs(bench, site):
+    return {"data": Server().benches[bench].sites[site].fetch_prunable_logs()}
+
+
+@application.route("/benches/<string:bench>/sites/<string:site>/logs/prune", methods=["POST"])
+@validate_bench_and_site
+def prune_logs(bench, site):
+    data = request.json or {}
+    doctypes = data.get("doctypes") or []
+    older_than_days = data.get("older_than_days")
+    try:
+        validate_prune_request(doctypes, older_than_days)
+    except ValueError as e:
+        return jsonify({"message": str(e)}), 400
+    job = Server().benches[bench].sites[site].prune_logs_job(doctypes, older_than_days)
+    return {"job": job}
+
+
 @application.route("/benches/<string:bench>/sites/<string:site>/apps", methods=["POST"])
 @validate_bench_and_site
 def install_app_site(bench, site):
@@ -702,13 +725,8 @@ def fetch_site_status(bench, site):
 @application.route("/benches/<string:bench>/sites/<string:site>/info", methods=["GET"])
 @validate_bench_and_site
 def fetch_site_info(bench, site):
-    return {"data": Server().benches[bench].sites[site].fetch_site_info()}
-
-
-@application.route("/benches/<string:bench>/sites/<string:site>/analytics", methods=["GET"])
-@validate_bench_and_site
-def fetch_site_analytics(bench, site):
-    return {"data": Server().benches[bench].sites[site].fetch_site_analytics()}
+    database_only = request.args.get("database_only") in ("1", "true", "True")
+    return {"data": Server().benches[bench].sites[site].fetch_site_info(database_only=database_only)}
 
 
 @application.route("/benches/<string:bench>/sites/<string:site>/backup", methods=["POST"])
@@ -757,6 +775,16 @@ def fetch_database_table_schema(bench, site):
     return {"job": job}
 
 
+@application.route("/benches/<string:bench>/code/read", methods=["POST"])
+@validate_bench
+def read_bench_code(bench):
+    data = request.json or {}
+    try:
+        return Server().benches[bench].read_code(data.get("tool"), data.get("args") or [])
+    except code_reader.CodeReadError as error:
+        return {"error": str(error)}, 400
+
+
 @application.route(
     "/benches/<string:bench>/sites/<string:site>/database/query/execute",
     methods=["POST"],
@@ -766,9 +794,14 @@ def run_sql(bench, site):
     query = request.json.get("query")
     commit = request.json.get("commit") or False
     as_dict = request.json.get("as_dict") or False
+    max_rows = request.json.get("max_rows")
+    max_statement_time = request.json.get("max_statement_time")
     return Response(
         json.dumps(
-            Server().benches[bench].sites[site].run_sql_query(query, commit, as_dict),
+            Server()
+            .benches[bench]
+            .sites[site]
+            .run_sql_query(query, commit, as_dict, max_rows, max_statement_time),
             cls=JSONEncoderForSQLQueryResult,
         ),
         mimetype="application/json",

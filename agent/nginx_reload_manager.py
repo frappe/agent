@@ -261,8 +261,11 @@ class NginxReloadManager:
         return 60 / self.max_reloads_per_minute
 
     @property
-    def max_reloads_per_minute(self) -> int:
-        return self.config.get("max_reloads_per_minute", 30)
+    def max_reloads_per_minute(self) -> float:
+        # Each reload drops the websockets of the old workers after `worker_shutdown_timeout`,
+        # and the clients reconnect at the same moment. That burst slows TLS for every site on
+        # the proxy, so reload at most once in 2 minutes.
+        return self.config.get("max_reloads_per_minute", 0.5)
 
     @property
     def max_interval_without_reload_minutes(self) -> int:

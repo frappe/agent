@@ -413,6 +413,30 @@ class TestSite(unittest.TestCase):
         self.assertEqual(db_file, "20260929_101500-streamed_site_test-%stream%-database.sql.gz")
         self.assertFalse(fnmatch.fnmatch(db_file, "*-streamed_site_test-database.sql.gz"))
 
+    def test_db_client_command_gets_password_from_env_not_from_its_command_line(self):
+        site_name = "db.site.test"
+        self._create_test_site(site_name)
+        config = {"db_name": "_a1", "db_password": "fake-db-password", "db_host": "db", "db_port": 3306}
+        with patch.object(Site, "config", new=config):
+            site = Site(site_name, self._get_test_bench())
+
+        option_files = []
+
+        def execute(command, executable=None, env=None):
+            with open(os.path.join(env["HOME"], ".my.cnf")) as option_file:
+                option_files.append(option_file.read())
+            return {"output": "tabUser"}
+
+        with patch.object(Site, "execute", side_effect=execute) as mock_execute, patch(
+            "agent.site.db_client_cli", return_value="mariadb"
+        ):
+            self.assertEqual(site.tables, ["tabUser"])
+
+        command = mock_execute.call_args.args[0]
+        self.assertNotIn("fake-db-password", command)
+        self.assertNotIn(" -p", command)
+        self.assertEqual(option_files, ['[client]\npassword="fake-db-password"\n'])
+
     @unittest.skip("fails with 'Server' has no attr 'job'")
     def test_valid_sites_property_of_bench_throws_if_site_config_is_corrupt(
         self,
@@ -801,3 +825,56 @@ class TestFixGlobalSearch(unittest.TestCase):
         site.rebuild_global_search_step = lambda: calls.append("rebuild")
         Site.fix_global_search.__wrapped__(site)
         self.assertEqual(calls, ["truncate", "rebuild"])
+
+
+class TestQueuedJobs(unittest.TestCase):
+    def _site(self, output):
+        site = Site.__new__(Site)
+        site.name = "example.com"
+        site.commands = []
+
+        def bench_execute(command, input=None):
+            site.commands.append(command)
+            if isinstance(output, Exception):
+                raise output
+            return {"output": output}
+
+        site.bench_execute = bench_execute
+        return site
+
+    def test_counts_jobs_of_the_site(self):
+        jobs = ["app.tasks.sync", "frappe.email.queue.flush", "app.tasks.sync"]
+        site = self._site(f"Some warning\n{json.dumps({'example.com': jobs})}")
+        self.assertEqual(site.get_queued_jobs(), {"app.tasks.sync": 2, "frappe.email.queue.flush": 1})
+        self.assertIn("frappe.utils.background_jobs.get_jobs", site.commands[0])
+        self.assertIn('"key": "job_name"', site.commands[0])
+
+    def test_no_jobs_when_execute_prints_nothing(self):
+        self.assertEqual(self._site("").get_queued_jobs(), {})
+        self.assertEqual(self._site("").describe_queued_jobs(), "")
+
+    def test_describe_names_the_jobs(self):
+        site = self._site('{"example.com": ["app.tasks.sync"]}')
+        self.assertEqual(site.describe_queued_jobs(), ' Queued jobs: {"app.tasks.sync": 1}')
+
+    def test_describe_hides_listing_errors(self):
+        self.assertEqual(self._site(RuntimeError("redis down")).describe_queued_jobs(), "")
+
+    def test_wait_timeout_error_names_the_jobs(self):
+        site = self._site('{"example.com": ["app.tasks.sync"]}')
+        site.bench_execute_ready = site.bench_execute
+
+        def bench_execute(command, input=None):
+            if command == "ready-for-migration":
+                raise AgentException({"output": "NOT READY for migration"})
+            return site.bench_execute_ready(command)
+
+        site.bench_execute = bench_execute
+        clock = iter([0, 0, 301])
+        time_patch = patch("agent.site.time.time", lambda: next(clock))
+        with time_patch, patch("agent.site.time.sleep"), self.assertRaises(Exception) as ctx:
+            Site.wait_till_ready.__wrapped__(site)
+
+        message = str(ctx.exception)
+        self.assertIn("Site might have lot of jobs in queue.", message)
+        self.assertIn('Queued jobs: {"app.tasks.sync": 1}', message)

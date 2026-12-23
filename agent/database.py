@@ -2,10 +2,41 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 from decimal import Decimal
 from typing import Any
 
 import peewee
+
+# Letters, digits, `_`, `-` and spaces, as in the names of DocTypes and their columns
+SAFE_IDENTIFIER = re.compile(r"[\w \-]+")
+
+
+# The statements a read only query may run. A read only transaction refuses writes, but a query
+# could end it with COMMIT and change the session back to read write, so nothing else may run.
+READ_ONLY_STATEMENT = re.compile(
+    r"(SELECT|SHOW|EXPLAIN|DESCRIBE|DESC|WITH|VALUES|CHECK\s+TABLES?)\b", re.IGNORECASE
+)
+# Comments, and the parentheses that may open a query such as `(SELECT ...) UNION (SELECT ...)`
+LEADING_COMMENTS_AND_PARENS = re.compile(r"^(\s+|\(|/\*.*?\*/|--[^\n]*(\n|$)|#[^\n]*(\n|$))+", re.DOTALL)
+
+
+def is_read_only_statement(query: str) -> bool:
+    """Whether one statement only reads. MariaDB runs what is in /*! ... */ comments, so those fail."""
+    if "/*!" in query or "/*M!" in query.upper():
+        return False
+    text = LEADING_COMMENTS_AND_PARENS.sub("", query)
+    if not READ_ONLY_STATEMENT.match(text):
+        return False
+    return not re.search(r"\bINTO\s+(OUTFILE|DUMPFILE)\b", text, re.IGNORECASE)
+
+
+def is_safe_identifier(name: str) -> bool:
+    """Return true if the name of a table or column can go into SQL in backticks or quotes.
+
+    The names come from the slow query log of a site, so a site can choose them.
+    """
+    return bool(SAFE_IDENTIFIER.fullmatch(name))
 
 
 class Database:
@@ -14,7 +45,15 @@ class Database:
         self.db: CustomPeeweeDB = CustomPeeweeDB(database, user=user, password=password, host=host, port=port)
 
     # Methods
-    def execute_query(self, query: str, commit: bool = False, as_dict: bool = False) -> tuple[bool, Any]:
+    def execute_query(
+        self,
+        query: str,
+        commit: bool = False,
+        as_dict: bool = False,
+        read_only: bool = False,
+        max_rows: int | None = None,
+        max_statement_time: float | None = None,
+    ) -> tuple[bool, Any]:
         """
         This function will take the query and run in database.
 
@@ -23,7 +62,14 @@ class Database:
         str: The output of the query. It can be the output or error message as well
         """
         try:
-            return True, self._run_sql(query, commit=commit, as_dict=as_dict)
+            return True, self._run_sql(
+                query,
+                commit=commit,
+                as_dict=as_dict,
+                read_only=read_only,
+                max_rows=max_rows,
+                max_statement_time=max_statement_time,
+            )
         except (peewee.ProgrammingError, peewee.InternalError, peewee.OperationalError) as e:
             return False, str(e)
         except Exception:
@@ -288,50 +334,71 @@ class Database:
         return result[0]["output"]
 
     def explain_queries(self, queries: list) -> dict:
-        if len(queries) == 0:
-            return {}
-        sql_query = ""
-        for query in queries:
-            sql_query += f"EXPLAIN {query};\n"
-        result = self._run_sql(query=sql_query, as_dict=True)
+        """Explain each query on its own. The result is keyed by the given query.
+
+        The slow query log can hold a truncated or merged query. A query that
+        MariaDB cannot explain is left out of the result, so it does not stop
+        the analysis of the other queries.
+        """
         data = {}
-        for record in result:
-            data[record["query"]] = record["output"]
+        for query in queries:
+            statement = query.strip().rstrip(";")
+            try:
+                result = self._run_sql(query=f"EXPLAIN {statement}", as_dict=True)
+            except peewee.ProgrammingError:
+                continue
+            data[query] = result[0]["output"]
         return data
 
-    def fetch_database_column_statistics(self, table):
-        """Get various stats about columns in a table.
+    def fetch_database_column_statistics(self, table: str, columns: list[str] | None = None) -> list[dict]:
+        """Get various stats about the columns of a table.
+
+        ANALYZE reads the full table. Give `columns` to analyze only these columns.
+        Without `columns`, all the columns are analyzed and the histogram is included.
 
         Refer:
             - https://mariadb.com/kb/en/engine-independent-table-statistics/
             - https://mariadb.com/kb/en/mysqlcolumn_stats-table/
         """
-        self._run_sql(
-            f"ANALYZE TABLE `{self.database_name}`.`{table}` PERSISTENT FOR ALL",
-        )
+        if columns is not None and not columns:
+            return []
 
+        for name in [table, *(columns or [])]:
+            if not is_safe_identifier(name):
+                raise ValueError(f"Not a valid table or column name: {name!r}")
+
+        if columns is None:
+            scope = "ALL"
+            histogram = ", decode_histogram(hist_type, histogram) as histogram"
+            column_filter = ""
+        else:
+            scope = "COLUMNS ({}) INDEXES ()".format(", ".join(f"`{column}`" for column in columns))
+            histogram = ""
+            column_filter = "and column_name in ({})".format(", ".join(f"'{column}'" for column in columns))
+
+        self._run_sql(f"ANALYZE TABLE `{self.database_name}`.`{table}` PERSISTENT FOR {scope}")
         results = self._run_sql(
             f"""
             SELECT
-                column_name, nulls_ratio, avg_length, avg_frequency,
-                decode_histogram(hist_type,histogram) as histogram
+                column_name, nulls_ratio, avg_length, avg_frequency{histogram}
             FROM
                 mysql.column_stats
             WHERE
                 db_name='{self.database_name}'
                 and table_name='{table}'
+                {column_filter}
             """,
             as_dict=True,
         )
-        if len(results) == 0:
+        rows = results[0]["output"]
+        if columns is None and not rows:
             raise Exception("Failed to fetch column stats")
-        result = results[0]["output"]
 
-        for row in results:
+        for row in rows:
             for column in ["nulls_ratio", "avg_length", "avg_frequency"]:
-                row[column] = float(row[column]) if row[column] else None
+                row[column] = float(row[column]) if row[column] is not None else None
 
-        return result
+        return rows
 
     def fetch_summarized_performance_report(self):
         queries = f"""
@@ -535,7 +602,14 @@ WHERE
 
     # Private helper methods
     def _run_sql(  # noqa C901
-        self, query: str, commit: bool = False, as_dict: bool = False, allow_all_stmt_types: bool = False
+        self,
+        query: str,
+        commit: bool = False,
+        as_dict: bool = False,
+        allow_all_stmt_types: bool = False,
+        read_only: bool = False,
+        max_rows: int | None = None,
+        max_statement_time: float | None = None,
     ) -> list[dict]:
         """
         Run sql query in database
@@ -549,6 +623,10 @@ WHERE
                 Otherwise it will return a dict of columns and data
         allow_all_stmt_types: True if you want to allow all type of sql statements
             Default: False
+        read_only: True to run only SELECT, SHOW, EXPLAIN, DESCRIBE, WITH, VALUES and CHECK TABLE
+            queries, in a read only transaction. For queries that users write. Implies commit=False.
+        max_rows: Return at most this many rows of each query, and mark the result `truncated`
+        max_statement_time: Stop each query that runs longer than this many seconds. Default: no limit
 
         Return Format:
         For as_dict = True:
@@ -590,6 +668,25 @@ WHERE
         if len(queries) == 0:
             raise peewee.ProgrammingError("No query provided")
 
+        if read_only:
+            commit = False
+            # Every query is checked before any runs, so an earlier one can't change what a later one may do
+            if not all(is_read_only_statement(q) for q in queries):
+                raise peewee.ProgrammingError(
+                    "Only SELECT, SHOW, EXPLAIN, DESCRIBE, WITH, VALUES and CHECK TABLE queries"
+                    " are allowed in read only mode"
+                )
+            self.db.execute_sql("SET SESSION TRANSACTION READ ONLY")
+
+        if max_statement_time:
+            # float() so the value from the request can't add SQL of its own
+            self.db.execute_sql(f"SET SESSION max_statement_time = {float(max_statement_time)}")
+
+        if max_rows:
+            max_rows = int(max_rows)
+            # The server stops at the cap, so a big result isn't loaded only to be cut. A query's LIMIT wins
+            self.db.execute_sql(f"SET SESSION sql_select_limit = {max_rows + 1}")
+
         # Start transaction
         self.db.begin()
         results = []
@@ -607,14 +704,20 @@ WHERE
                     row_count = None
                     cursor = self.db.execute_sql(q)
                     row_count = cursor.rowcount
+                    truncated = False
                     if cursor.description:
-                        rows = cursor.fetchall()
+                        rows = cursor.fetchmany(max_rows + 1) if max_rows else cursor.fetchall()
+                        if max_rows and len(rows) > max_rows:
+                            rows, truncated = rows[:max_rows], True
                         columns = [d[0] for d in cursor.description]
                         if as_dict:
                             output = list(map(lambda x: dict(zip(columns, x)), rows))
                         else:
                             output = {"columns": columns, "data": rows}
-                    results.append({"query": q, "output": output, "row_count": row_count})
+                    result = {"query": q, "output": output, "row_count": row_count}
+                    if max_rows:
+                        result["truncated"] = truncated
+                    results.append(result)
             except:
                 # if query execution fails, rollback the transaction and raise the error
                 transaction.rollback()

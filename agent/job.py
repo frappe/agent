@@ -4,7 +4,10 @@ import datetime
 import json
 import logging
 import os
+import subprocess
+import time
 import traceback
+from contextlib import suppress
 from typing import TYPE_CHECKING
 
 import wrapt
@@ -22,8 +25,10 @@ from redis import Redis
 from rq import Queue, get_current_job
 from rq.command import send_stop_job_command
 from rq.job import Job as RQJob
+from rq.timeouts import JobTimeoutException
 
 from agent.callbacks import callback
+from agent.redact import redact_call_arguments
 
 if TYPE_CHECKING:
     from agent.base import Base
@@ -40,7 +45,9 @@ if os.environ.get("SENTRY_DSN"):
 logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT = 4 * 3600
-MAX_TIMEOUT = 24 * 3600
+# Press is the real limit: its fail_old_jobs marks a job that is still running after
+# STUCK_JOB_DAYS (2 days) as failed. Stay under it, and change both together.
+MAX_TIMEOUT = 47 * 3600
 
 agent_database = SqliteDatabase(
     "jobs.sqlite3",
@@ -126,6 +133,8 @@ class Job(Action):
         self.model.name = name
         self.model.status = "Pending"
         self.model.enqueue = datetime.datetime.now()
+        # Press reads this data while the job runs, so it must not carry a password
+        args, kwargs = redact_call_arguments(function, args, kwargs)
         self.model.data = json.dumps(
             {
                 "function": function.__func__.__name__,
@@ -146,6 +155,13 @@ class Job(Action):
     @save
     def stop(self):
         send_stop_job_command(self.redis, self.job.get_id())
+        # The worker kills the horse a moment later. Kill the container processes after that,
+        # or the job's finally blocks start new commands that live on.
+        for _ in range(15):
+            if self.job.get_status(refresh=True) != "started":
+                break
+            time.sleep(0.2)
+        kill_container_processes(self.model.id)
         self.job.refresh()
         self.model.data = json.dumps(self.job.to_dict(), default=str)
         self.model.status = "Failure"
@@ -156,6 +172,51 @@ class Job(Action):
             self.stop()
         else:
             self.cancel()
+
+
+JOB_ID_VARIABLE = "AGENT_JOB_ID"
+
+
+def job_containers_key(job_id) -> str:
+    return f"agent:job:{job_id}:containers"
+
+
+def record_job_container(job_id, container: str):
+    key = job_containers_key(job_id)
+    redis = connection()
+    redis.sadd(key, container)
+    redis.expire(key, MAX_TIMEOUT + 3600)
+
+
+def kill_container_processes(job_id):
+    """Kill what the job still runs inside bench containers.
+
+    Stopping a job, or its timeout, kills the work horse and its `docker exec`
+    clients, but Docker does not kill an exec'd process when its client dies. So
+    the migrate keeps running in the container, with its database locks.
+    docker_execute puts the job id in the environment of each command, and every
+    child process inherits it.
+    """
+    # -z -x: match one whole NUL-separated variable, so job 12 does not match job 123
+    find = f"grep -lsxz {JOB_ID_VARIABLE}={job_id} /proc/[0-9]*/environ | cut -d/ -f3"
+    # Repeat until nothing matches: a process can fork between the grep and the kill
+    script = f'for _ in 1 2 3 4 5; do p=$({find}); [ -z "$p" ] && break; kill -9 $p; done'
+    for container in connection().smembers(job_containers_key(job_id)):
+        with suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                # Reading another user's environ needs CAP_SYS_PTRACE, which only --privileged gives
+                ["docker", "exec", "--privileged", "-u", "root", container.decode(), "sh", "-c", script],
+                capture_output=True,
+                timeout=10,
+            )
+
+
+def failure_data(exception: Exception) -> dict:
+    data = {"traceback": "".join(traceback.format_exc())}
+    # Base.execute puts the output of the timed out command on the exception
+    if isinstance(exception, JobTimeoutException) and hasattr(exception, "output"):
+        data["output"] = exception.output
+    return data
 
 
 def step(name):
@@ -170,7 +231,7 @@ def step(name):
             instance.step_record.failure(e.data)
             raise e
         except Exception as e:
-            instance.step_record.failure({"traceback": "".join(traceback.format_exc())})
+            instance.step_record.failure(failure_data(e))
             raise e
         else:
             instance.step_record.success(result)
@@ -268,28 +329,52 @@ def job(name: str, priority="default", timeout=None, on_success=None, on_failure
                 instance.job_record.failure(e.data)
                 raise e
             except Exception as e:
-                instance.job_record.failure({"traceback": "".join(traceback.format_exc())})
+                instance.job_record.failure(failure_data(e))
                 raise e
             else:
                 instance.job_record.success(result)
             return result
         agent_job_id = get_agent_job_id()
         agent_job_timeout = _requested_job_timeout()
-        instance.job_record.enqueue(name, wrapped, args, kwargs, agent_job_id)
         final_timeout = resolve_job_timeout(agent_job_timeout, timeout, _configured_job_timeout)
-        queue(priority).enqueue_call(
-            wrapped,
-            args=args,
-            kwargs=kwargs,
-            timeout=final_timeout,
-            result_ttl=24 * 3600,
-            job_id=str(instance.job_record.model.id),
-            on_success=on_success or callback,
-            on_failure=on_failure or callback,
-        )
+        instance.job_record.enqueue(name, wrapped, args, kwargs, agent_job_id)
+        try:
+            queue(priority).enqueue_call(
+                wrapped,
+                args=args,
+                kwargs=kwargs,
+                timeout=final_timeout,
+                result_ttl=24 * 3600,
+                job_id=str(instance.job_record.model.id),
+                on_success=on_success or callback,
+                on_failure=on_failure or callback,
+            )
+        except Exception:
+            # Press looks up job records by agent_job_id to decide whether a job was
+            # delivered. A record without an RQ job stays Pending forever, and press
+            # stops retrying it. Remove it, so press sees the job as undelivered.
+            # Redis can accept the job and the reply still get lost: then keep it.
+            if _rq_job_exists(instance.job_record.model.id):
+                return instance.job_record.model.id
+            _discard_job_record(instance.job_record)
+            raise
         return instance.job_record.model.id
 
     return wrapper
+
+
+def _rq_job_exists(job_id) -> bool:
+    try:
+        return RQJob.exists(str(job_id), connection=connection())
+    except Exception:
+        return False
+
+
+def _discard_job_record(job_record: Job):
+    try:
+        job_record.model.delete_instance()
+    except Exception:
+        logger.exception("Could not delete job record %s after a failed enqueue", job_record.model.id)
 
 
 def get_agent_job_id():
