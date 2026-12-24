@@ -19,6 +19,7 @@ import requests
 
 from agent.base import AgentException, Base
 from agent.database import Database
+from agent.encryption_key import EncryptionKeyRotation
 from agent.file_pruner import FilePruner
 from agent.job import job, step
 from agent.log_pruner import LogPruner
@@ -31,6 +32,8 @@ if TYPE_CHECKING:
     from agent.bench import Bench
 
 READS_KEY = "allow_reads_during_maintenance"
+# Frappe v16 web processes can use a cached site config for this long
+SITE_CONFIG_CACHE_SECONDS = 60
 LIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib")
 
 
@@ -1571,6 +1574,34 @@ print(">>>" + frappe.session.sid + "<<<")
     @step("Prune Files")
     def prune_files(self, file_types: list[str], older_than_days: int):
         return FilePruner(self.directory, self.db_instance()).prune(file_types, older_than_days)
+
+    @job("Rotate Encryption Key")
+    def rotate_encryption_key_job(self):
+        rotation = EncryptionKeyRotation(self)
+        rotation.validate()
+        in_maintenance_mode = bool(self.config.get("maintenance_mode"))
+        if not in_maintenance_mode:
+            self.enable_maintenance_mode()
+        try:
+            self.wait_for_config_cache()
+            self.wait_till_ready()
+            result = self.rotate_encryption_key(rotation)
+            # Two-factor secrets are cached with the old key
+            self.clear_cache()
+        finally:
+            if not in_maintenance_mode:
+                self.disable_maintenance_mode()
+        return result
+
+    @step("Wait for Config Cache")
+    def wait_for_config_cache(self):
+        """Wait until every process of the site has seen maintenance mode"""
+        age = time.time() - os.path.getmtime(self.config_file)
+        time.sleep(min(max(SITE_CONFIG_CACHE_SECONDS - age, 0), SITE_CONFIG_CACHE_SECONDS))
+
+    @step("Rotate Encryption Key")
+    def rotate_encryption_key(self, rotation: EncryptionKeyRotation):
+        return rotation.run()
 
     @staticmethod
     def pick_stream_chunk_size(file_size_bytes, total_ram_bytes):
