@@ -4,7 +4,9 @@ import inspect
 import re
 
 REDACTED = "********"
-VALUE = r"""('[^']*'|"[^"]*"|\S+)"""
+# One shell word: shlex.quote("it's") gives 'it'"'"'s', so join the quoted and bare parts.
+# A lone quote with no partner, such as in cut-off output, takes the rest of the word.
+VALUE = r"""((?:'[^']*'|"[^"]*"|[^\s'"]+)+(?:['"]\S*)?|['"]\S*)"""
 # `--admin-password value` or `--password=value`; `--password-stdin` takes no value
 PASSWORD_FLAG_PATTERN = re.compile(rf"(--(?![\w-]*-stdin\b)[\w-]*password[\w-]*(?:\s+|=))(?!-){VALUE}")
 # `bench --site x set-admin-password value`
