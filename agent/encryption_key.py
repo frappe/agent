@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import os
+import time
 from collections import Counter
 from contextlib import suppress
 from typing import TYPE_CHECKING, NamedTuple
+
+import peewee
 
 if TYPE_CHECKING:
     from cryptography.fernet import Fernet
@@ -12,6 +15,11 @@ if TYPE_CHECKING:
 
 SECRET_TABLES = ("__Auth", "tabDefaultValue")
 OTP_SECRET_SUFFIX = "_otpsecret"
+# Long enough for a database server to restart
+RECONNECT_SECONDS = 300
+RECONNECT_INTERVAL_SECONDS = 5
+# "Unknown thread id" and "You are not owner of thread", when another connection has the id now
+CONNECTION_GONE_ERRORS = (1094, 1095)
 
 
 class EncryptionKeyError(Exception):
@@ -34,6 +42,8 @@ class EncryptionKeyRotation:
 
     def __init__(self, site: Site):
         self.site = site
+        # False while the config can have another key than the database
+        self.config_matches_database = True
 
     def validate(self):
         """Refuse a site that cannot be rotated, before it goes into maintenance mode"""
@@ -57,17 +67,26 @@ class EncryptionKeyRotation:
         new_config = with_new_keys(config)
         self.old, self.new = load_key(config["encryption_key"]), load_key(new_config["encryption_key"])
         self._validate_engines()
-        config_written = False
+        self.connection_id = self.db.execute_sql("SELECT CONNECTION_ID()").fetchone()[0]
         try:
             with self.db.atomic():
                 result = self._reencrypt()
-                config_written = True
+                self.config_matches_database = False
                 self._write_config(new_config)
         except BaseException:
-            if config_written and self._database_uses_old_key(result):
-                self._write_config(config)
+            if not self.config_matches_database:
+                self._match_config_to_database(config, result)
             raise
+        self.config_matches_database = True
         return result
+
+    def _match_config_to_database(self, old_config: dict, result: dict):
+        """Put the old config back if the rotation was undone. A lost connection hides that."""
+        committed = bool(result["rotated"]) and self._database_uses_new_key()
+        # A failed config write has already put the old config back
+        if not committed and self.site.config != old_config:
+            self._write_config(old_config)
+        self.config_matches_database = True
 
     def _validate_engines(self):
         """Only InnoDB can undo a rotation that fails halfway"""
@@ -131,20 +150,29 @@ class EncryptionKeyRotation:
         with open(self.site.config_file) as config_file:
             os.fsync(config_file.fileno())
 
-    def _database_uses_old_key(self, result: dict) -> bool:
-        """Whether the rotation was undone. A lost connection hides the result of a commit.
+    def _database_uses_new_key(self) -> bool:
+        deadline = time.monotonic() + RECONNECT_SECONDS
+        while True:
+            try:
+                self._end_rotation_connection()
+                return any(decrypt(self.new, secret.value) is not None for secret in self._stored_secrets())
+            except Exception as error:
+                if time.monotonic() > deadline:
+                    raise EncryptionKeyError(
+                        "Could not read which encryption_key the database uses. The site config has the new "
+                        "key. If that key cannot read the saved passwords, put the old key back"
+                    ) from error
+            time.sleep(RECONNECT_INTERVAL_SECONDS)
 
-        If the database can't be reached, say no: the new key exists only in the site config,
-        while Press has the old one.
-        """
-        if not result["rotated"]:
-            return True
+    def _end_rotation_connection(self):
+        """The server can keep a lost connection open, with its transaction neither committed nor undone"""
         with suppress(Exception):
             self.db.close()
         try:
-            return not any(decrypt(self.new, secret.value) for secret in self._stored_secrets())
-        except Exception:
-            return False
+            self.db.execute_sql("KILL CONNECTION %s", (self.connection_id,))
+        except peewee.PeeweeException as error:
+            if error.args[0] not in CONNECTION_GONE_ERRORS:
+                raise
 
 
 def with_new_keys(config: dict) -> dict:

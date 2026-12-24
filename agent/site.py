@@ -1589,7 +1589,8 @@ print(">>>" + frappe.session.sid + "<<<")
             # Two-factor secrets are cached with the old key
             self.clear_cache()
         finally:
-            if not in_maintenance_mode:
+            # With the wrong key in its config, a live site would save passwords that are lost later
+            if not in_maintenance_mode and rotation.config_matches_database:
                 self.disable_maintenance_mode()
         return result
 
