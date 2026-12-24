@@ -16,6 +16,7 @@ from glob import glob
 from ipaddress import IPv6Address, ip_address
 from pathlib import Path, PurePath
 from random import choices
+from shlex import quote
 from textwrap import indent
 from typing import TYPE_CHECKING, TypedDict
 from urllib.parse import urlparse
@@ -248,7 +249,7 @@ class Bench(Base):
                 f"bench new-site --no-mariadb-socket "
                 f"--mariadb-root-username {temp_user} "
                 f"--mariadb-root-password {temp_password} "
-                f"--admin-password {admin_password} "
+                f"--admin-password {quote(admin_password)} "
                 f"--db-name {site_database} {name}"
             )
         finally:

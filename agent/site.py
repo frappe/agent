@@ -136,7 +136,7 @@ class Site(Base):
                 "--force restore "
                 f"--mariadb-root-username {temp_user} "
                 f"--mariadb-root-password {temp_password} "
-                f"--admin-password {admin_password} "
+                f"--admin-password {quote(admin_password)} "
                 f"{public_file_option} "
                 f"{private_file_option} "
                 f"{database_file}"
@@ -302,7 +302,7 @@ class Site(Base):
                 f"reinstall --yes "
                 f"--mariadb-root-username {temp_user} "
                 f"--mariadb-root-password {temp_password} "
-                f"--admin-password {admin_password}"
+                f"--admin-password {quote(admin_password)}"
             )
         finally:
             self.bench.drop_mariadb_user(self.name, mariadb_root_password, self.database)
@@ -516,7 +516,7 @@ class Site(Base):
         last_name = quote(last_name)
         if password:
             password = quote(password)
-        command = f"add-system-manager {email} --first-name {first_name} --last-name {last_name}"
+        command = f"add-system-manager {quote(email)} --first-name {first_name} --last-name {last_name}"
         if password:
             command += f" --password {password}"
         return self.bench_execute(command)
@@ -1711,9 +1711,9 @@ print(">>>" + frappe.session.sid + "<<<")
 
     @step("Add Database Index With Bench Command")
     def _add_database_index(self, doctype, columns):
-        command = f"add-database-index --doctype '{doctype}' "
+        command = f"add-database-index --doctype {quote(doctype)} "
         for column in columns:
-            command += f"--column '{column}' "
+            command += f"--column {quote(column)} "
 
         return self.bench_execute(command)
 
