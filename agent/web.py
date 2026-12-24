@@ -750,6 +750,13 @@ def prune_files(bench, site):
     return {"job": job}
 
 
+@application.route("/benches/<string:bench>/sites/<string:site>/encryption-key/rotate", methods=["POST"])
+@validate_bench_and_site
+def rotate_encryption_key(bench, site):
+    job = Server().benches[bench].sites[site].rotate_encryption_key_job()
+    return {"job": job}
+
+
 @application.route("/benches/<string:bench>/sites/<string:site>/apps", methods=["POST"])
 @validate_bench_and_site
 def install_app_site(bench, site):
