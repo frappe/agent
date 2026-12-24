@@ -10,7 +10,7 @@ from unittest.mock import patch
 from cryptography.fernet import Fernet, InvalidToken
 
 from agent.base import Base
-from agent.database import Database
+from agent.database import CustomPeeweeDB, Database
 from agent.encryption_key import EncryptionKeyError, EncryptionKeyRotation
 from agent.site import Site
 from agent.tests.test_database import DatabaseTestInstance
@@ -159,32 +159,40 @@ class TestEncryptionKeyRotation(unittest.TestCase):
         set_config(*write.call_args.args, **write.call_args.kwargs)
         self.assert_nothing_changed()
 
+    def fail_the_commit(self, committed: bool):
+        """Fail the one commit that follows the config write. Peewee also commits after plain reads."""
+        commit = CustomPeeweeDB.commit
+        failures = []
+
+        def fail_once(database):
+            config_written = self.site.config["encryption_key"] != self.old_key
+            if failures or not config_written:
+                return commit(database)
+            failures.append(database)
+            if committed:
+                commit(database)
+            raise RuntimeError("Lost connection")
+
+        return patch.object(CustomPeeweeDB, "commit", fail_once)
+
     def test_failed_commit_puts_the_old_key_back(self):
         self.add_password("Inbox", "secret")
-        commit = patch("agent.database.CustomPeeweeDB.commit", side_effect=RuntimeError("Commit failed"))
-        with commit, self.assertRaisesRegex(RuntimeError, "Commit failed"):
+        with self.fail_the_commit(committed=False), self.assertRaisesRegex(RuntimeError, "Lost connection"):
             self.rotate()
         self.assert_nothing_changed()
 
     def test_new_key_stays_when_the_commit_worked_but_its_reply_was_lost(self):
         self.add_password("Inbox", "secret")
-
-        def commit_and_lose_the_reply(database):
-            database.connection().commit()
-            raise RuntimeError("Lost connection")
-
-        with patch("agent.database.CustomPeeweeDB.commit", autospec=True) as commit:
-            commit.side_effect = commit_and_lose_the_reply
-            with self.assertRaisesRegex(RuntimeError, "Lost connection"):
-                self.rotate()
-
+        with self.fail_the_commit(committed=True), self.assertRaisesRegex(RuntimeError, "Lost connection"):
+            self.rotate()
         self.assertNotEqual(self.site.config["encryption_key"], self.old_key)
         self.assertEqual(self.read(self.stored("Inbox")), "secret")
 
     def test_refuses_tables_that_cannot_roll_back(self):
         self.add_password("Inbox", "secret")
-        self.sql("ALTER TABLE `__Auth` ENGINE=MyISAM")
-        with self.assertRaisesRegex(EncryptionKeyError, "not InnoDB: __Auth"):
+        # The primary key of __Auth is too long for MyISAM
+        self.sql("ALTER TABLE `tabDefaultValue` ENGINE=MyISAM")
+        with self.assertRaisesRegex(EncryptionKeyError, "not InnoDB: tabDefaultValue"):
             self.rotate()
         self.assert_nothing_changed()
 
