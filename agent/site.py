@@ -93,7 +93,7 @@ class Site(Base):
             data["apps"][app] = {}
             log = data["apps"][app]
             if app != "frappe":
-                log["install"] = self.bench_execute(f"install-app {app}")
+                log["install"] = self.bench_execute(f"install-app {quote(app)}")
                 output.append(log["install"]["output"])
         data["output"] = "\n".join(output)
         return data
@@ -101,15 +101,15 @@ class Site(Base):
     @step("Install App on Site")
     def install_app(self, app):
         try:
-            return self.bench_execute(f"install-app {app} --force")
+            return self.bench_execute(f"install-app {quote(app)} --force")
         except AgentException as e:
             if "Error: no such option: --force" in e.data["output"]:
-                return self.bench_execute(f"install-app {app}")  # not available in < v14
+                return self.bench_execute(f"install-app {quote(app)}")  # not available in < v14
             raise
 
     @step("Uninstall App from Site")
     def uninstall_app(self, app):
-        return self.bench_execute(f"uninstall-app {app} --no-backup --yes --force")
+        return self.bench_execute(f"uninstall-app {quote(app)} --no-backup --yes --force")
 
     @step("Restore Site")
     def restore_site(
@@ -136,7 +136,7 @@ class Site(Base):
                 "--force restore "
                 f"--mariadb-root-username {temp_user} "
                 f"--mariadb-root-password {temp_password} "
-                f"--admin-password {admin_password} "
+                f"--admin-password {quote(admin_password)} "
                 f"{public_file_option} "
                 f"{private_file_option} "
                 f"{database_file}"
@@ -302,7 +302,7 @@ class Site(Base):
                 f"reinstall --yes "
                 f"--mariadb-root-username {temp_user} "
                 f"--mariadb-root-password {temp_password} "
-                f"--admin-password {admin_password}"
+                f"--admin-password {quote(admin_password)}"
             )
         finally:
             self.bench.drop_mariadb_user(self.name, mariadb_root_password, self.database)
@@ -516,7 +516,7 @@ class Site(Base):
         last_name = quote(last_name)
         if password:
             password = quote(password)
-        command = f"add-system-manager {email} --first-name {first_name} --last-name {last_name}"
+        command = f"add-system-manager {quote(email)} --first-name {first_name} --last-name {last_name}"
         if password:
             command += f" --password {password}"
         return self.bench_execute(command)
@@ -557,7 +557,7 @@ class Site(Base):
 
     @step("Update Saas Plan")
     def update_plan(self, plan):
-        self.bench_execute(f"update-site-plan {plan}")
+        self.bench_execute(f"update-site-plan {quote(plan)}")
 
     def build_bypass_unlink_shim(self, out_path):
         """Compile the bypass_unlink LD_PRELOAD shim from source into ``out_path``.
@@ -702,7 +702,7 @@ class Site(Base):
 
     @step("Set Administrator Password")
     def set_admin_password(self, password):
-        return self.bench_execute(f"set-admin-password {password}")
+        return self.bench_execute(f"set-admin-password {quote(password)}")
 
     @step("Wait for Enqueued Jobs")
     def wait_till_ready(self):
@@ -837,7 +837,7 @@ class Site(Base):
         installed_apps = json.loads(self.bench_execute("execute frappe.get_installed_apps")["output"])
         for app in installed_apps:
             if app not in apps_to_keep:
-                self.bench_execute(f"remove-from-installed-apps '{app}'")
+                self.bench_execute(f"remove-from-installed-apps {quote(app)}")
                 self.bench_execute("clear-cache")
 
     @step("Disable Maintenance Mode")
@@ -954,7 +954,7 @@ print(">>>" + frappe.session.sid + "<<<")
             sid = res.group(1)
         if (
             (not sid or sid == user or sid == "Guest")
-            and (output := self.bench_execute(f"browse --user {user}")["output"])
+            and (output := self.bench_execute(f"browse --user {quote(user)}")["output"])
             and (res := re.search(r"\?sid=([a-z0-9]*)", output))
         ):
             sid = res.group(1)
@@ -1711,9 +1711,9 @@ print(">>>" + frappe.session.sid + "<<<")
 
     @step("Add Database Index With Bench Command")
     def _add_database_index(self, doctype, columns):
-        command = f"add-database-index --doctype '{doctype}' "
+        command = f"add-database-index --doctype {quote(doctype)} "
         for column in columns:
-            command += f"--column '{column}' "
+            command += f"--column {quote(column)} "
 
         return self.bench_execute(command)
 
