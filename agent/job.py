@@ -34,13 +34,19 @@ if TYPE_CHECKING:
     from agent.base import Base
 
 
-if os.environ.get("SENTRY_DSN"):
+def setup_sentry():
+    """Report errors without local variables, which can hold passwords and keys"""
     try:
         import sentry_sdk
-
-        sentry_sdk.init(dsn=os.environ["SENTRY_DSN"])
     except ImportError:
-        pass
+        return
+    # `rq worker --sentry-dsn` has its own client, made before the worker imports this module
+    dsn = os.environ.get("SENTRY_DSN") or sentry_sdk.get_client().dsn
+    if dsn:
+        sentry_sdk.init(dsn=dsn, include_local_variables=False)
+
+
+setup_sentry()
 
 logger = logging.getLogger(__name__)
 
