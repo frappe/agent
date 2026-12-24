@@ -19,6 +19,20 @@ class TestRedactText(unittest.TestCase):
             "bench --site a.test set-admin-password ********",
         )
 
+    def test_masks_whole_shell_quoted_password(self):
+        self.assertEqual(
+            redact_text("bench --site a.test set-admin-password 'it'\"'\"'s fake' --x"),
+            "bench --site a.test set-admin-password ******** --x",
+        )
+        self.assertEqual(
+            redact_text("bench new-site --admin-password 'it'\"'\"'s fake' --db-name x"),
+            "bench new-site --admin-password ******** --db-name x",
+        )
+
+    def test_masks_password_with_unpaired_quote(self):
+        self.assertEqual(redact_text("tool --password it's x"), "tool --password ******** x")
+        self.assertEqual(redact_text("tool --password 'fake"), "tool --password ********")
+
     def test_masks_attached_mariadb_password(self):
         self.assertEqual(
             redact_text("mariadb-dump -h db -u _a1 -pfake _a1 | gzip > a.gz"),
