@@ -683,6 +683,30 @@ def prune_logs(bench, site):
     return {"job": job}
 
 
+<<<<<<< HEAD
+=======
+@application.route("/benches/<string:bench>/sites/<string:site>/files/prune", methods=["POST"])
+@validate_bench_and_site
+def prune_files(bench, site):
+    data = request.json or {}
+    file_types = data.get("file_types") or []
+    older_than_days = data.get("older_than_days")
+    try:
+        validate_prune_files_request(file_types, older_than_days)
+    except ValueError as e:
+        return jsonify({"message": str(e)}), 400
+    job = Server().benches[bench].sites[site].prune_files_job(file_types, older_than_days)
+    return {"job": job}
+
+
+@application.route("/benches/<string:bench>/sites/<string:site>/encryption-key/rotate", methods=["POST"])
+@validate_bench_and_site
+def rotate_encryption_key(bench, site):
+    job = Server().benches[bench].sites[site].rotate_encryption_key_job()
+    return {"job": job}
+
+
+>>>>>>> 4e5a664 (feat(site): Add a job that rotates a site's encryption key)
 @application.route("/benches/<string:bench>/sites/<string:site>/apps", methods=["POST"])
 @validate_bench_and_site
 def install_app_site(bench, site):
