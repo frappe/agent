@@ -5,8 +5,9 @@ import os
 import shutil
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import peewee
 from cryptography.fernet import Fernet, InvalidToken
 
 from agent.base import Base
@@ -151,15 +152,14 @@ class TestEncryptionKeyRotation(unittest.TestCase):
 
     def test_failed_config_write_changes_nothing(self):
         self.add_password("Inbox", "secret")
-        set_config = self.site.set_config
-        write = patch.object(self.site, "set_config", side_effect=[OSError("No space left"), None])
-        with write as write, self.assertRaisesRegex(OSError, "No space left"):
-            self.rotate()
-        # The second write puts the old config back
-        set_config(*write.call_args.args, **write.call_args.kwargs)
+        rotation = EncryptionKeyRotation(self.site)
+        write = patch.object(self.site, "set_config", side_effect=OSError("No space left"))
+        with write, self.assertRaisesRegex(OSError, "No space left"):
+            rotation.run()
+        self.assertTrue(rotation.config_matches_database)
         self.assert_nothing_changed()
 
-    def fail_the_commit(self, committed: bool):
+    def fail_the_commit(self, committed: bool, keep_transaction_open=False):
         """Fail the one commit that follows the config write. Peewee also commits after plain reads."""
         commit = CustomPeeweeDB.commit
         failures = []
@@ -171,6 +171,10 @@ class TestEncryptionKeyRotation(unittest.TestCase):
             failures.append(database)
             if committed:
                 commit(database)
+            if keep_transaction_open:
+                # The server doesn't know yet that the agent has lost this connection
+                self.addCleanup(database.connection().close)
+                database._state.conn = Mock()
             raise RuntimeError("Lost connection")
 
         return patch.object(CustomPeeweeDB, "commit", fail_once)
@@ -187,6 +191,37 @@ class TestEncryptionKeyRotation(unittest.TestCase):
             self.rotate()
         self.assertNotEqual(self.site.config["encryption_key"], self.old_key)
         self.assertEqual(self.read(self.stored("Inbox")), "secret")
+
+    def test_old_key_comes_back_when_the_server_still_holds_the_lost_transaction(self):
+        self.add_password("Inbox", "secret")
+        rotation = EncryptionKeyRotation(self.site)
+        lost_connection = self.fail_the_commit(committed=False, keep_transaction_open=True)
+        with lost_connection, self.assertRaisesRegex(RuntimeError, "Lost connection"):
+            rotation.run()
+        self.assertTrue(rotation.config_matches_database)
+        self.assert_nothing_changed()
+
+    def fail_to_reconnect(self, *results):
+        return patch.object(EncryptionKeyRotation, "_end_rotation_connection", side_effect=results)
+
+    @patch("agent.encryption_key.RECONNECT_INTERVAL_SECONDS", 0)
+    def test_waits_for_a_database_that_restarts(self):
+        self.add_password("Inbox", "secret")
+        refused = peewee.OperationalError(2003, "Can't connect")
+        with self.fail_the_commit(committed=False), self.fail_to_reconnect(refused, refused, None):
+            self.assertRaisesRegex(RuntimeError, "Lost connection", self.rotate)
+        self.assert_nothing_changed()
+
+    @patch("agent.encryption_key.RECONNECT_INTERVAL_SECONDS", 0)
+    @patch("agent.encryption_key.RECONNECT_SECONDS", -1)
+    def test_reports_when_the_database_does_not_come_back(self):
+        self.add_password("Inbox", "secret")
+        rotation = EncryptionKeyRotation(self.site)
+        refused = peewee.OperationalError(2003, "Can't connect")
+        with self.fail_the_commit(committed=False), self.fail_to_reconnect(refused):
+            self.assertRaisesRegex(EncryptionKeyError, "Could not read which", rotation.run)
+        self.assertFalse(rotation.config_matches_database)
+        self.assertNotEqual(self.site.config["encryption_key"], self.old_key)
 
     def test_refuses_tables_that_cannot_roll_back(self):
         self.add_password("Inbox", "secret")
@@ -227,7 +262,9 @@ class TestRotateEncryptionKeyJob(unittest.TestCase):
         "disable_maintenance_mode",
     )
 
-    def run_job(self, config: dict, failing_step: str | None = None) -> list[str]:
+    def run_job(
+        self, config: dict, failing_step: str | None = None, config_matches_database=True
+    ) -> list[str]:
         """Run the job without its decorator, and return the steps that ran"""
         calls = []
 
@@ -240,7 +277,8 @@ class TestRotateEncryptionKeyJob(unittest.TestCase):
             return step
 
         site = type("FakeSite", (), {"config": config, **{s: staticmethod(record(s)) for s in self.STEPS}})()
-        with patch("agent.site.EncryptionKeyRotation"):
+        with patch("agent.site.EncryptionKeyRotation") as rotation:
+            rotation.return_value.config_matches_database = config_matches_database
             try:
                 Site.rotate_encryption_key_job.__wrapped__(site)
             except RuntimeError as error:
@@ -257,3 +295,7 @@ class TestRotateEncryptionKeyJob(unittest.TestCase):
         calls = self.run_job({}, failing_step="wait_till_ready")
         self.assertNotIn("rotate_encryption_key", calls)
         self.assertEqual(calls[-1], "disable_maintenance_mode")
+
+    def test_site_stays_in_maintenance_mode_if_its_key_may_be_wrong(self):
+        calls = self.run_job({}, failing_step="rotate_encryption_key", config_matches_database=False)
+        self.assertEqual(calls[-1], "rotate_encryption_key")
