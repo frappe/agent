@@ -147,7 +147,7 @@ class EncryptionKeyRotation:
 
     def _write_config(self, config: dict):
         self.site.set_config(config, release_lock=False)
-        with open(self.site.config_file) as config_file:
+        with self.site.open_shared(self.site.config_file) as config_file:
             os.fsync(config_file.fileno())
 
     def _database_uses_new_key(self) -> bool:

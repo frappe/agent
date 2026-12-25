@@ -28,6 +28,7 @@ from agent.application_storage_analyzer import (
 )
 from agent.base import AgentException, Base
 from agent.bench import Bench
+from agent.bench_files import make_directories, open_file
 from agent.exceptions import BenchNotExistsException, RegistryDownException
 from agent.job import Job, Step, job, step
 from agent.nfs_handler import NFSHandler
@@ -307,7 +308,7 @@ class Server(Base):
                 if not os.path.exists(path):
                     continue
 
-                with open(path, "r") as f:
+                with open_file(path) as f:
                     content = f.read()
 
                 content = content.replace("127.0.0.1", "0.0.0.0")
@@ -758,7 +759,7 @@ class Server(Base):
             # then it is an incomplete site directory.
             # Move it to the sites/archived directory
             archived_sites_directory = os.path.join(target.sites_directory, "archived")
-            os.makedirs(archived_sites_directory, exist_ok=True)
+            make_directories(archived_sites_directory, target.sites_directory)
             archived_site_path = os.path.join(
                 archived_sites_directory,
                 f"{site.name}-{datetime.now().isoformat()}",
@@ -1331,15 +1332,17 @@ class Server(Base):
                 raise e
 
     def _render_template(self, template, context, outfile, options=None):
+        content = self._render(template, context, options)
+        with open(outfile, "w") as f:
+            f.write(content)
+
+    def _render(self, template, context, options=None) -> str:
         if options is None:
             options = {}
         options.update({"loader": PackageLoader("agent", "templates")})
         environment = Environment(**options)
         environment.globals["nginx_http2"] = nginx_has_http2_fix()
-        template = environment.get_template(template)
-
-        with open(outfile, "w") as f:
-            f.write(template.render(**context))
+        return environment.get_template(template).render(**context)
 
     def _update_supervisor(self):
         self.execute("sudo supervisorctl reread")

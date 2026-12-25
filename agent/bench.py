@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from functools import partial
 from glob import glob
 from ipaddress import IPv6Address, ip_address
-from pathlib import Path, PurePath
+from pathlib import PurePath
 from random import choices
 from shlex import quote
 from textwrap import indent
@@ -26,6 +26,7 @@ import requests
 from agent import code_reader
 from agent.app import App
 from agent.base import AgentException, Base
+from agent.bench_files import is_regular_file, make_directories, open_file, replace_file
 from agent.exceptions import InvalidSiteConfigException, SiteNotExistsException
 from agent.job import JOB_ID_VARIABLE, job, record_job_container, step
 from agent.mariadb_client import password_env
@@ -343,6 +344,16 @@ class Bench(Base):
         with password_env(mariadb_root_password) as env:
             return self.execute(command, input=query, env=env)
 
+    def _move_monitor_log(self, source: str, target: str) -> bool:
+        if not is_regular_file(source):
+            return False
+        shutil.move(source, target)
+        # Only the agent can change the file now, so this check is final
+        if is_regular_file(target):
+            return True
+        os.remove(target)
+        return False
+
     def fetch_monitor_data(self):
         lines = []
         try:
@@ -356,9 +367,7 @@ class Bench(Base):
                 logs_directory,
                 f"{self.name}-{time}-monitor.json.log",
             )
-            if os.path.exists(monitor_log_file):
-                shutil.move(monitor_log_file, target_file)
-
+            if self._move_monitor_log(monitor_log_file, target_file):
                 with open(target_file) as f:
                     for line in f.readlines():
                         try:
@@ -505,8 +514,7 @@ class Bench(Base):
     @step("Download Backup Files")
     def download_files(self, name, database_url, public_url, private_url):
         download_directory = os.path.join(self.sites_directory, "downloads")
-        if not os.path.exists(download_directory):
-            os.mkdir(download_directory)
+        make_directories(download_directory, self.sites_directory)
         directory = tempfile.mkdtemp(prefix="agent-upload-", suffix=f"-{name}", dir=download_directory)
         database_file = download_file(database_url, prefix=directory) if database_url else ""
         private_file = download_file(private_url, prefix=directory) if private_url else ""
@@ -689,7 +697,7 @@ class Bench(Base):
             os.path.join(self.config_directory, "redis-queue.conf"),
             os.path.join(self.config_directory, "redis-cache.conf"),
         ]:
-            with open(conf_file, "r") as f:
+            with open_file(conf_file) as f:
                 content = f.read()
 
             if not content.endswith("\n"):
@@ -762,7 +770,7 @@ class Bench(Base):
 
     def generate_supervisor_config(self):
         supervisor_config = os.path.join(self.directory, "config", "supervisor.conf")
-        self.server._render_template(
+        content = self.server._render(
             "bench/supervisor.conf",
             {
                 "background_workers": self.bench_config["background_workers"],
@@ -784,8 +792,8 @@ class Bench(Base):
                 "is_flow_server_enabled": self.common_site_config.get("flow_server_manager") == "supervisor",
                 "host_server": self.server.config["name"],
             },
-            supervisor_config,
         )
+        replace_file(supervisor_config, content)
 
     def _get_custom_workers_group(self):
         custom_workers = self.common_site_config.get("workers", {})
@@ -1050,7 +1058,7 @@ class Bench(Base):
 
     @property
     def common_site_config(self):
-        with open(self.config_file, "r") as f:
+        with self.open_shared(self.config_file) as f:
             return json.load(f)
 
     def set_bench_config(self, value, indent=1):
@@ -1097,17 +1105,17 @@ class Bench(Base):
         the bench outside it.
         """
         relative = ["sites", "patches", app]
-        patch_dir = Path(os.path.join(self.directory, *relative))
-        patch_dir.mkdir(parents=True, exist_ok=True)
+        patch_dir = os.path.join(self.directory, *relative)
+        make_directories(patch_dir, self.sites_directory)
 
         bench_container_dir = "/home/frappe/frappe-bench"
         patch_container_dir = os.path.join(bench_container_dir, *relative, filename)
 
-        patch_path = patch_dir / filename
-        if patch_path.is_file():
+        patch_path = os.path.join(patch_dir, filename)
+        if is_regular_file(patch_path):
             return patch_container_dir
 
-        with patch_path.open("w") as f:
+        with open_file(patch_path, "x", self.sites_directory) as f:
             f.write(patch)
 
         return patch_container_dir
@@ -1456,7 +1464,7 @@ def get_site_from_name(name: str, new_name: str, bench: Bench):
 
 def _touch_currentsite_file(bench: Bench):
     file = os.path.join(bench.sites_directory, "currentsite.txt")
-    open(file, "w").close()
+    open_file(file, "w").close()
 
 
 def _inactive_scheduler_sites(bench: Bench):

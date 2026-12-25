@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
-import tempfile
 import time
 import traceback
 from collections import deque
@@ -13,17 +11,17 @@ from datetime import datetime
 from functools import partial
 from typing import TYPE_CHECKING
 
-import filelock
 import redis
 from rq.timeouts import JobTimeoutException
 
+from agent.bench_files import BenchFileLock, backup_file, list_files, open_file, replace_file
 from agent.exceptions import AgentException
 from agent.job import connection, kill_container_processes
 from agent.redact import redact_command, redact_text
 from agent.utils import get_execution_result
 
 if TYPE_CHECKING:
-    from typing import Any, Callable
+    from typing import Any, BinaryIO, Callable, TextIO
 
     from agent.job import Job, Step
 
@@ -63,7 +61,7 @@ class Base:
         self.data: dict[str, str] = {}
 
         # internal
-        self._config_file_lock: filelock.FileLock | None = None
+        self._config_file_lock: BenchFileLock | None = None
 
     def __repr__(self):
         return f"{self.__class__.__name__}({self.name})"
@@ -279,10 +277,11 @@ class Base:
         """
         if for_update:
             if not self._config_file_lock:
-                self._config_file_lock = filelock.FileLock(self.config_file + ".lock")
+                self._config_file_lock = BenchFileLock(self.config_file + ".lock")
+                self._config_file_lock.root = self.shared_root(self.config_file)
             self._config_file_lock.acquire()
 
-        with open(self.config_file, "r") as f:
+        with self.open_shared(self.config_file) as f:
             return json.load(f)
 
     def set_config(self, value: dict, indent=1, release_lock: bool = True):
@@ -293,23 +292,12 @@ class Base:
             release_lock (bool, optional): Release the lock after setting the config. Defaults to True.
                                            If we have more writes to do, then we should not release the lock.
 
-        To prevent partial writes, we need to first write the config to a temporary file,
-        then rename it to the original file.
+        The previous config stays as <config_file>.bak. The new one is moved into place,
+        to prevent partial writes.
         """
-        with tempfile.NamedTemporaryFile(mode="w", delete=False) as temp_file:
-            json.dump(value, temp_file, indent=indent, sort_keys=True)
-            temp_file.flush()
-            os.fsync(temp_file.fileno())
-            temp_file.close()
-
-        os.rename(self.config_file, self.config_file + ".bak")
-
-        try:
-            shutil.copy2(temp_file.name, self.config_file)
-            os.remove(temp_file.name)
-        except Exception as e:
-            os.rename(self.config_file + ".bak", self.config_file)
-            raise e
+        root = self.shared_root(self.config_file)
+        backup_file(self.config_file, root)
+        replace_file(self.config_file, json.dumps(value, indent=indent, sort_keys=True), root, mode=0o600)
 
         if release_lock and self._config_file_lock:
             self._config_file_lock.release()
@@ -317,24 +305,17 @@ class Base:
     def write_file_with_backup(self, path: str, content: str):
         """Keep the previous version as <path>.bak and replace <path> atomically.
 
-        Unlike set_config, the temp file is written next to the target so
-        os.replace stays on one filesystem: a kill at any point leaves <path>
-        either fully old or fully new, never truncated.
+        A kill at any point leaves <path> either fully old or fully new, never truncated.
         """
-        shutil.copy2(path, path + ".bak")
+        backup_file(path)
+        replace_file(path, content)
 
-        fd, temp_path = tempfile.mkstemp(dir=os.path.dirname(path), prefix=f".{os.path.basename(path)}.")
-        try:
-            with os.fdopen(fd, "w") as f:
-                f.write(content)
-                f.flush()
-                os.fsync(f.fileno())
-            shutil.copymode(path, temp_path)
-            os.replace(temp_path, path)
-        except Exception:
-            with suppress(OSError):
-                os.remove(temp_path)
-            raise
+    def shared_root(self, path: str) -> str:
+        """The folder above the path that the container cannot replace. See agent.bench_files."""
+        return os.path.dirname(path)
+
+    def open_shared(self, path: str, mode: str = "r", **kwargs):
+        return open_file(path, mode, self.shared_root(path), **kwargs)
 
     def log(self):
         data = self.data.copy()
@@ -345,35 +326,21 @@ class Base:
 
     @property
     def logs(self):
-        def path(file):
-            return os.path.join(self.logs_directory, file)
-
-        def modified_time(file):
-            return os.path.getctime(path(file))
-
         try:
-            log_files = sorted(
-                os.listdir(self.logs_directory),
-                key=modified_time,
-                reverse=True,
-            )
-            payload = []
-
-            for x in log_files:
-                stats = os.stat(path(x))
-                payload.append(
-                    {
-                        "name": x,
-                        "size": stats.st_size / 1000,
-                        "created": str(datetime.fromtimestamp(stats.st_ctime)),
-                        "modified": str(datetime.fromtimestamp(stats.st_mtime)),
-                    }
-                )
-
-            return payload
-
+            root = self.shared_root(os.path.join(self.logs_directory, "file"))
+            log_files = list_files(self.logs_directory, root)
         except FileNotFoundError:
             return []
+
+        return [
+            {
+                "name": name,
+                "size": stats.st_size / 1000,
+                "created": str(datetime.fromtimestamp(stats.st_ctime)),
+                "modified": str(datetime.fromtimestamp(stats.st_mtime)),
+            }
+            for name, stats in sorted(log_files, key=lambda file: file[1].st_ctime, reverse=True)
+        ]
 
     def retrieve_log(self, name, lines: int | None = None, search: str | None = None):
         """The log's text. With `lines`, only its last lines; with `search`, its last lines that hold it."""
@@ -381,10 +348,12 @@ class Base:
             return ""
         log_file = os.path.join(self.logs_directory, name)
         if search:
-            return matching_lines(log_file, lines or MAX_LOG_LINES, search)
+            with self.open_shared(log_file, errors="replace") as file:
+                return matching_lines(file, lines or MAX_LOG_LINES, search)
         if lines:
-            return last_lines(log_file, lines)
-        with open(log_file) as lf:
+            with self.open_shared(log_file, "rb") as file:
+                return last_lines(file, lines)
+        with self.open_shared(log_file) as lf:
             return lf.read()
 
     def __del__(self):
@@ -394,26 +363,24 @@ class Base:
                 self._config_file_lock.release()
 
 
-def last_lines(path: str, count: int) -> str:
+def last_lines(file: BinaryIO, count: int) -> str:
     """The file's last `count` lines, read from its end, so a large log isn't read whole."""
-    with open(path, "rb") as file:
-        end = file.seek(0, os.SEEK_END)
-        data = b""
-        # One newline more than asked for, so the first kept line is whole
-        while end > 0 and data.count(b"\n") <= count:
-            step = min(LOG_BLOCK_BYTES, end)
-            end -= step
-            file.seek(end)
-            data = file.read(step) + data
+    end = file.seek(0, os.SEEK_END)
+    data = b""
+    # One newline more than asked for, so the first kept line is whole
+    while end > 0 and data.count(b"\n") <= count:
+        step = min(LOG_BLOCK_BYTES, end)
+        end -= step
+        file.seek(end)
+        data = file.read(step) + data
     return b"".join(data.splitlines(keepends=True)[-count:]).decode(errors="replace")
 
 
-def matching_lines(path: str, count: int, search: str) -> str:
+def matching_lines(file: TextIO, count: int, search: str) -> str:
     """The last `count` lines of the file that hold `search`, case ignored."""
     needle = search.lower()
     kept: deque[str] = deque(maxlen=count)
-    with open(path, errors="replace") as file:
-        for line in file:
-            if needle in line.lower():
-                kept.append(line)
+    for line in file:
+        if needle in line.lower():
+            kept.append(line)
     return "".join(kept)

@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 import requests
 
 from agent.base import AgentException, Base
+from agent.bench_files import remove_file
 from agent.database import Database
 from agent.encryption_key import EncryptionKeyRotation
 from agent.file_pruner import FilePruner
@@ -60,7 +61,7 @@ class Site(Base):
         self.previous_tables_file = os.path.join(self.directory, "previous_tables.json")
         self.previous_reads_file = os.path.join(self.directory, "previous_reads.json")
 
-        if not os.path.isdir(self.directory):
+        if os.path.islink(self.directory) or not os.path.isdir(self.directory):
             raise OSError(f"Path {self.directory} is not a directory")
 
         if not os.path.exists(self.config_file):
@@ -80,6 +81,10 @@ class Site(Base):
             # An empty setting is harmless, and the site can still serve requests
             if setting not in (None, "") and not DATABASE_SETTING_PATTERN.fullmatch(str(setting)):
                 raise ValueError(f"Invalid database setting in the config of {self.name}")
+
+    def shared_root(self, path: str) -> str:
+        # The container can replace the site folder, but not the sites folder
+        return self.bench.sites_directory
 
     def bench_execute(self, command, input=None):
         return self.bench.docker_execute(f"bench --site {self.name} {command}", input=input)
@@ -483,6 +488,7 @@ class Site(Base):
         with self.reads_blocked():
             for backup_file in os.listdir(self.backup_directory):
                 backup_file_path = os.path.join(self.backup_directory, backup_file)
+                self.open_shared(backup_file_path, "rb").close()  # Refuses a link
                 data["tables"][backup_file] = self._load_table_dump(backup_file_path)
         return data
 
@@ -496,13 +502,13 @@ class Site(Base):
         config = self.get_config(for_update=True)
         # A killed job never puts the setting back, so its file still has the real one
         if not os.path.exists(self.previous_reads_file):
-            with open(self.previous_reads_file, "w") as f:
+            with self.open_shared(self.previous_reads_file, "w") as f:
                 json.dump({READS_KEY: config[READS_KEY]} if READS_KEY in config else {}, f)
         self.set_config({**config, READS_KEY: 0})
         try:
             yield
         finally:
-            with open(self.previous_reads_file) as f:
+            with self.open_shared(self.previous_reads_file) as f:
                 previous = json.load(f)
             config = self.get_config(for_update=True)
             config.pop(READS_KEY, None)
@@ -523,12 +529,12 @@ class Site(Base):
     @step("Update ERPNext Configuration")
     def update_erpnext_config(self, value):
         config_file = os.path.join(self.directory, "journeys_config.json")
-        with open(config_file, "r") as f:
+        with self.open_shared(config_file) as f:
             config = json.load(f)
 
         config.update(value)
 
-        with open(config_file, "w") as f:
+        with self.open_shared(config_file, "w") as f:
             json.dump(config, f, indent=1, sort_keys=True)
 
     @step("Create User")
@@ -704,13 +710,13 @@ class Site(Base):
                 offsite_path = os.path.join(prefix, file_name)
                 offsite_files[file_name] = offsite_path
 
-                with open(backup_file["path"], "rb") as data:
+                with self.open_shared(backup_file["path"], "rb") as data:
                     s3.upload_fileobj(data, bucket, offsite_path)
         finally:
             if not keep_files_locally_after_offsite_backup:
                 for backup_file in backup_files.values():
                     with contextlib.suppress(FileNotFoundError):
-                        os.remove(backup_file["path"])
+                        remove_file(backup_file["path"], self.bench.sites_directory)
 
         return offsite_files
 
@@ -782,7 +788,7 @@ class Site(Base):
     @step("Backup Site Tables")
     def tablewise_backup(self):
         tables = self.tables
-        with open(self.previous_tables_file, "w") as ptf:
+        with self.open_shared(self.previous_tables_file, "w") as ptf:
             json.dump(tables, ptf, indent=4, sort_keys=True)
 
         dump_command = db_dump_cli()
@@ -791,7 +797,8 @@ class Site(Base):
         for table in tables:
             backup_file = os.path.join(self.backup_directory, f"{table}.sql.gz")
             output = self.execute_db_client(
-                "set -o pipefail && "
+                # The backup folder is new, so no file may be there yet
+                "set -o pipefail -o noclobber && "
                 f"{dump_command} --single-transaction --quick --lock-tables=false "
                 f"-h {self.host} -P {self.db_port} -u {self.user} "
                 f"-- {self.database} {quote(table)} "
@@ -878,6 +885,7 @@ class Site(Base):
             for table in self.tables_to_restore:
                 backup_file = os.path.join(self.backup_directory, f"{table}.sql.gz")
                 if os.path.exists(backup_file):
+                    self.open_shared(backup_file, "rb").close()  # Refuses a link
                     data["restored"][table] = self._load_table_dump(backup_file)
 
             dropped_tables = self.drop_new_tables()
@@ -1005,12 +1013,12 @@ print(">>>" + frappe.session.sid + "<<<")
 
     @property
     def touched_tables(self):
-        with open(self.touched_tables_file, "r") as f:
+        with self.open_shared(self.touched_tables_file) as f:
             return json.load(f)
 
     @property
     def previous_tables(self):
-        with open(self.previous_tables_file, "r") as f:
+        with self.open_shared(self.previous_tables_file) as f:
             return json.load(f)
 
     @property
@@ -1233,7 +1241,7 @@ print(">>>" + frappe.session.sid + "<<<")
                         # open()/Popen() raising), the SIGPIPE handler still has
                         # something concrete to surface. Overwritten on success.
                         rclone_results[file] = (None, "rclone reader thread crashed or never started")
-                        with open(fifo_path, "rb") as fd:
+                        with self.open_shared(fifo_path, "rb") as fd:
                             if abort_event.is_set():
                                 # Released by the finally block after a failure; don't
                                 # start an upload that would only push partial data.
@@ -1407,7 +1415,7 @@ print(">>>" + frappe.session.sid + "<<<")
                 # doesn't wait on a stuck open().
                 for path in fifo_paths.values():
                     with contextlib.suppress(OSError):
-                        os.close(os.open(path, os.O_RDWR | os.O_NONBLOCK))
+                        os.close(os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW))
                 # On any failure, best-effort delete the streamed keys: rclone may
                 # have finalized a truncated object on a normal EOF, and the job is
                 # failing, so don't leave a partial object behind in S3.
