@@ -1005,12 +1005,15 @@ class Bench(Base):
                 sites[directory] = Site(directory, self)
             except json.decoder.JSONDecodeError as jde:
                 output = self.readable_jde_err(f"Error parsing JSON in {directory}", jde)
-                try:
-                    self.execute(
-                        f"echo '{output}';exit {int(validate_configs)}",
-                    )  # exit 1 to make sure the job fails and shows output
-                except AgentException as e:
-                    raise InvalidSiteConfigException(e.data, directory) from e
+                self.data = end_execution(
+                    get_execution_result("Parse site_config.json", self.directory),
+                    output,
+                    "Failure" if validate_configs else "Success",
+                )
+                self.skip_output_log = False
+                self.log()
+                if validate_configs:
+                    raise InvalidSiteConfigException(self.data, directory) from jde
             except Exception:
                 pass
         return sites

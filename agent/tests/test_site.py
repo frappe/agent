@@ -437,7 +437,6 @@ class TestSite(unittest.TestCase):
         self.assertNotIn(" -p", command)
         self.assertEqual(option_files, ['[client]\npassword="fake-db-password"\n'])
 
-    @unittest.skip("fails with 'Server' has no attr 'job'")
     def test_valid_sites_property_of_bench_throws_if_site_config_is_corrupt(
         self,
     ):
@@ -454,8 +453,11 @@ class TestSite(unittest.TestCase):
 }
 """,  # missing comma above
         )
-        with self.assertRaises(AgentException):
+        with patch.object(Bench, "update_redis"), self.assertRaises(AgentException) as error:
             bench._sites(validate_configs=True)
+        self.assertEqual(error.exception.site, site_name)
+        self.assertEqual(error.exception.data["status"], "Failure")
+        self.assertIn(f"Error parsing JSON in {site_name}", error.exception.data["output"])
 
     def test_valid_sites_property_of_bench_doesnt_throw_for_assets_apps_txt(
         self,
