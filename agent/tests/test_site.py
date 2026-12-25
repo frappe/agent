@@ -368,8 +368,8 @@ class TestSite(unittest.TestCase):
         bench = self._get_test_bench()
         old_name = "old-site-name"
         self._create_test_site(old_name)
-        with patch.object(Site, "config"):
-            site = Site(old_name, bench)
+        self._make_site_config(old_name)
+        site = Site(old_name, bench)
         new_name = "new-site-name"
 
         with patch.object(Site, "rename", new=Site.rename.__wrapped__):
@@ -405,13 +405,28 @@ class TestSite(unittest.TestCase):
     def test_streamed_backup_names_carry_site_slug_and_stay_out_of_frappe_recent_backup_glob(self):
         site_name = "streamed.site.test"
         self._create_test_site(site_name)
-        with patch.object(Site, "config"):
-            site = Site(site_name, self._get_test_bench())
+        self._make_site_config(site_name)
+        site = Site(site_name, self._get_test_bench())
 
         db_file = site.streamed_backup_prefix("20260929_101500") + "-database.sql.gz"
 
         self.assertEqual(db_file, "20260929_101500-streamed_site_test-%stream%-database.sql.gz")
         self.assertFalse(fnmatch.fnmatch(db_file, "*-streamed_site_test-database.sql.gz"))
+
+    def test_site_accepts_only_plain_database_settings(self):
+        site_name = "settings.site.test"
+        self._create_test_site(site_name)
+        bench = self._get_test_bench()
+        config = {"db_name": "_a1", "db_password": "fake-db-password"}
+        valid = [{}, {"db_host": "10.0.0.1"}, {"db_host": "db-1.example.com"}, {"db_port": "3307"}]
+        invalid = [{"db_host": "db host"}, {"db_name": "a'b"}, {"db_user": "-a"}, {"db_port": "3306 1"}]
+
+        for settings_ in valid:
+            with self.subTest(settings_), patch.object(Site, "config", new={**config, **settings_}):
+                Site(site_name, bench)
+        for settings_ in invalid:
+            with self.subTest(settings_), patch.object(Site, "config", new={**config, **settings_}):
+                self.assertRaises(ValueError, Site, site_name, bench)
 
     def test_db_client_command_gets_password_from_env_not_from_its_command_line(self):
         site_name = "db.site.test"

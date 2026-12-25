@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 READS_KEY = "allow_reads_during_maintenance"
 # Frappe v16 web processes can use a cached site config for this long
 SITE_CONFIG_CACHE_SECONDS = 60
+DATABASE_SETTING_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]*")
 LIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib")
 
 
@@ -63,7 +64,13 @@ class Site(Base):
         )  # Prefer the db user specified in site config, fallback to db name for backward compatibility
         self.password = self.config["db_password"]
         self.host = self.config.get("db_host", self.bench.host)
-        self.db_port = self.config.get("db_port", self.bench.db_port)
+        self.db_port = int(self.config.get("db_port", self.bench.db_port))
+        self.validate_database_settings()
+
+    def validate_database_settings(self):
+        for setting in (self.database, self.user, self.host):
+            if not DATABASE_SETTING_PATTERN.fullmatch(str(setting)):
+                raise ValueError(f"Invalid database setting in the config of {self.name}")
 
     def bench_execute(self, command, input=None):
         return self.bench.docker_execute(f"bench --site {self.name} {command}", input=input)

@@ -339,7 +339,7 @@ class Bench(Base):
 
     def execute_as_mariadb_root(self, query, mariadb_root_password):
         # The query can hold a password, so it goes through stdin; neither is in argv or job data
-        command = f"mysql -h {self.host} -P {self.db_port} -uroot"
+        command = f"mysql -h {quote(self.host)} -P {quote(str(self.db_port))} -uroot"
         with password_env(mariadb_root_password) as env:
             return self.execute(command, input=query, env=env)
 
