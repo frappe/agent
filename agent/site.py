@@ -34,13 +34,21 @@ if TYPE_CHECKING:
 READS_KEY = "allow_reads_during_maintenance"
 # Frappe v16 web processes can use a cached site config for this long
 SITE_CONFIG_CACHE_SECONDS = 60
+SITE_NAME_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 DATABASE_SETTING_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]*")
 LIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib")
+
+
+def quote_identifier(name: str) -> str:
+    return "`" + name.replace("`", "``") + "`"
 
 
 class Site(Base):
     def __init__(self, name: str, bench: Bench):
         super().__init__()
+
+        if not SITE_NAME_PATTERN.fullmatch(name):
+            raise ValueError(f"Invalid site name {name!r}")
 
         self.name = name
         self.bench = bench
@@ -64,12 +72,13 @@ class Site(Base):
         )  # Prefer the db user specified in site config, fallback to db name for backward compatibility
         self.password = self.config["db_password"]
         self.host = self.config.get("db_host", self.bench.host)
-        self.db_port = int(self.config.get("db_port", self.bench.db_port))
+        self.db_port = self.config.get("db_port", self.bench.db_port)
         self.validate_database_settings()
 
     def validate_database_settings(self):
-        for setting in (self.database, self.user, self.host):
-            if not DATABASE_SETTING_PATTERN.fullmatch(str(setting)):
+        for setting in (self.database, self.user, self.host, self.db_port):
+            # An empty setting is harmless, and the site can still serve requests
+            if setting not in (None, "") and not DATABASE_SETTING_PATTERN.fullmatch(str(setting)):
                 raise ValueError(f"Invalid database setting in the config of {self.name}")
 
     def bench_execute(self, command, input=None):
@@ -504,8 +513,9 @@ class Site(Base):
         # Put back the rows the table had, even ones its JSON CHECK rejects
         return self.execute_db_client(
             "set -o pipefail && "
-            f"gunzip -c '{backup_file}' | "
-            f"{db_client_cli()} --init-command='SET SESSION check_constraint_checks=0' "
+            f"gunzip -c {quote(backup_file)} | "
+            # Older clients do not have the sandbox option, and ignore it with the loose prefix
+            f"{db_client_cli()} --loose-sandbox --init-command='SET SESSION check_constraint_checks=0' "
             f"-h {self.host} -P {self.db_port} -u {self.user} {self.database}",
             executable="/bin/bash",
         )
@@ -551,13 +561,13 @@ class Site(Base):
     def reset_site_usage(self):
         pattern = f"{self.database}|rate-limit-counter-[0-9]*"
         password = urlparse(self.bench.config.get("redis_cache")).password
-        password_arg = f"-a '{password}'" if password else ""
-        keys_command = f"redis-cli --raw -p 13000 {password_arg} KEYS '{pattern}'"
+        password_arg = f"-a {quote(password)}" if password else ""
+        keys_command = f"redis-cli --raw -p 13000 {password_arg} KEYS {quote(pattern)}"
         keys = self.bench.docker_execute(keys_command)
         data = {"keys": keys, "get": [], "delete": []}
         for key in keys["output"].splitlines():
-            get = self.bench.docker_execute(f"redis-cli -p 13000 {password_arg} GET '{key}'")
-            delete = self.bench.docker_execute(f"redis-cli -p 13000 {password_arg} DEL '{key}'")
+            get = self.bench.docker_execute(f"redis-cli -p 13000 {password_arg} GET {quote(key)}")
+            delete = self.bench.docker_execute(f"redis-cli -p 13000 {password_arg} DEL {quote(key)}")
             data["get"].append(get)
             data["delete"].append(delete)
         return data
@@ -784,8 +794,8 @@ class Site(Base):
                 "set -o pipefail && "
                 f"{dump_command} --single-transaction --quick --lock-tables=false "
                 f"-h {self.host} -P {self.db_port} -u {self.user} "
-                f"{self.database} '{table}' "
-                f" | gzip > '{backup_file}'",
+                f"-- {self.database} {quote(table)} "
+                f" | gzip > {quote(backup_file)}",
                 executable="/bin/bash",
             )
             data["tables"][table] = output
@@ -880,7 +890,7 @@ class Site(Base):
         for table in new_tables:
             output = self.execute_db_client(
                 f"{db_client_cli()} -h {self.host} -P {self.db_port} -u {self.user} "
-                f"{self.database} -e 'DROP TABLE `{table}`'"
+                f"{self.database} -e {quote(f'DROP TABLE {quote_identifier(table)}')}"
             )
             data["dropped"][table] = output
         return data
@@ -1529,11 +1539,11 @@ print(">>>" + frappe.session.sid + "<<<")
         failed_optimizations = []
 
         for table in tables:
-            query = f"OPTIMIZE TABLE `{table}`"
+            query = f"OPTIMIZE TABLE {quote_identifier(table)}"
             try:
                 self.execute_db_client(
                     f"{db_client_cli()} -sN -h {self.host} -P {self.db_port} "
-                    f"-u{self.user} {self.database} -e '{query}'"
+                    f"-u{self.user} {self.database} -e {quote(query)}"
                 )
                 optimized_tables.append(table)
             except:  # noqa # pylint: disable=bare-except

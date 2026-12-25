@@ -1014,6 +1014,8 @@ class Bench(Base):
                 self.log()
                 if validate_configs:
                     raise InvalidSiteConfigException(self.data, directory) from jde
+            except ValueError as error:
+                print(f"Skipped {directory!r} in {self.name}: {error}")
             except Exception:
                 pass
         return sites
@@ -1491,7 +1493,8 @@ def _get_domains(sites: list[Site]):
     domains: dict[str, str] = {}
     for site in sites:
         for domain in site.config.get("domains", []):
-            domains[domain] = site.name
+            if _is_plain_domain(domain):
+                domains[domain] = site.name
     return domains
 
 
@@ -1500,6 +1503,12 @@ _HOSTNAME_PATTERN = re.compile(
     r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*"
 )
 _UNSAFE_NGINX_VALUE_PATTERN = re.compile(r"[\s\x00-\x1f\x7f\"';{}\\]")
+
+
+def _is_plain_domain(domain: object) -> bool:
+    if not isinstance(domain, str) or not domain or domain.startswith("~"):
+        return False
+    return not _UNSAFE_NGINX_VALUE_PATTERN.search(domain)
 
 
 def _json_decoded_cors_origin(origin: str) -> object:

@@ -4,6 +4,7 @@ import fnmatch
 import json
 import os
 import random
+import shlex
 import shutil
 import string
 import unittest
@@ -17,9 +18,9 @@ from hypothesis import strategies as st
 from testcontainers.nginx import NginxContainer
 
 from agent.base import AgentException
-from agent.bench import Bench, _get_cors_origins, _normalize_cors_origins
+from agent.bench import Bench, _get_cors_origins, _get_domains, _normalize_cors_origins
 from agent.server import Server
-from agent.site import Site
+from agent.site import Site, quote_identifier
 
 NGINX_FUZZ_ALPHABET = string.ascii_letters + string.digits + ":;/?.-_[]@{}\"'\\\n\r\t *,$"
 CORS_NGINX_HYPOTHESIS_CASES = 512
@@ -418,7 +419,13 @@ class TestSite(unittest.TestCase):
         self._create_test_site(site_name)
         bench = self._get_test_bench()
         config = {"db_name": "_a1", "db_password": "fake-db-password"}
-        valid = [{}, {"db_host": "10.0.0.1"}, {"db_host": "db-1.example.com"}, {"db_port": "3307"}]
+        valid = [
+            {},
+            {"db_host": "10.0.0.1"},
+            {"db_host": "db-1.example.com"},
+            {"db_port": "3307"},
+            {"db_host": "", "db_port": None},
+        ]
         invalid = [{"db_host": "db host"}, {"db_name": "a'b"}, {"db_user": "-a"}, {"db_port": "3306 1"}]
 
         for settings_ in valid:
@@ -427,6 +434,34 @@ class TestSite(unittest.TestCase):
         for settings_ in invalid:
             with self.subTest(settings_), patch.object(Site, "config", new={**config, **settings_}):
                 self.assertRaises(ValueError, Site, site_name, bench)
+
+    def test_bench_lists_only_sites_with_plain_names(self):
+        for name in ("plain-1.site.test", "two words", "a;b"):
+            self._create_test_site(name)
+            self._make_site_config(name)
+        self.assertEqual(list(self._get_test_bench().sites), ["plain-1.site.test"])
+
+    def test_get_domains_skips_values_that_are_not_plain(self):
+        domains = ["a.test", "b_c.test", "x y", "x;", "~x", "", None]
+        site = SimpleNamespace(name="site.test", config={"domains": domains})
+        self.assertEqual(_get_domains([site]), {"a.test": "site.test", "b_c.test": "site.test"})
+
+    def test_table_names_are_quoted_in_commands(self):
+        site_name = "tables.site.test"
+        self._create_test_site(site_name)
+        self._make_site_config(site_name)
+        site = Site(site_name, self._get_test_bench())
+        self.assertEqual(quote_identifier("a`b"), "`a``b`")
+
+        with patch.object(Site, "execute_db_client") as execute, patch(
+            "agent.site.db_client_cli", return_value="mariadb"
+        ), patch.object(Site, "tables", new=["it's"]), patch.object(Site, "previous_tables", new=[]):
+            site.drop_new_tables()
+            site._load_table_dump("/backup/it's.sql.gz")
+
+        drop, load = (shlex.split(call.args[0]) for call in execute.call_args_list)
+        self.assertEqual(drop[-1], "DROP TABLE `it's`")
+        self.assertIn("/backup/it's.sql.gz", load)
 
     def test_db_client_command_gets_password_from_env_not_from_its_command_line(self):
         site_name = "db.site.test"
