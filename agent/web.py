@@ -995,7 +995,9 @@ def migrate_site(bench, site):
 )
 @validate_bench_and_site
 def clear_site_cache(bench, site):
-    job = Server().benches[bench].sites[site].clear_cache_job()
+    # An older press never asks to clear the sessions
+    data = request.get_json(silent=True) or {}
+    job = Server().benches[bench].sites[site].clear_cache_job(bool(data.get("clear_sessions")))
     return {"job": job}
 
 
