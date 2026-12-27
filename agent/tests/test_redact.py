@@ -39,6 +39,12 @@ class TestRedactText(unittest.TestCase):
             "mariadb-dump -h db -u _a1 -p******** _a1 | gzip > a.gz",
         )
 
+    def test_masks_redis_password(self):
+        self.assertEqual(
+            redact_text("docker exec bench-1 redis-cli -p 13000 -a fake DEL '_a1|session'"),
+            "docker exec bench-1 redis-cli -p 13000 -a ******** DEL '_a1|session'",
+        )
+
     def test_masks_password_in_list_command_shown_in_traceback(self):
         self.assertEqual(
             redact_text("Command '['bench', '--admin-password', 'fake']' returned non-zero exit status 1."),
@@ -49,6 +55,7 @@ class TestRedactText(unittest.TestCase):
         for text in (
             "docker login --password-stdin registry.test",
             "mariadb -h db -P 3306 -u _a1 _a1 -e 'SHOW TABLES'",
+            "redis-cli -p 13000 KEYS x | grep -a y",
             "ssh -p 22 host",
             "Access denied for user '_a1'@'10.0.0.1' (using password: YES)",
         ):
