@@ -824,13 +824,29 @@ class Site(Base):
         return self.bench_execute("build-search-index")
 
     @job("Clear Cache")
-    def clear_cache_job(self):
-        self.clear_cache()
+    def clear_cache_job(self, clear_sessions: bool = False):
+        self.clear_cache(clear_sessions)
         self.clear_website_cache()
 
     @step("Clear Cache")
-    def clear_cache(self):
-        return self.bench_execute("clear-cache")
+    def clear_cache(self, clear_sessions: bool = False):
+        result = self.bench_execute("clear-cache")
+        if clear_sessions:
+            # Before version 15, clear-cache leaves the sessions in the cache
+            self._clear_sessions()
+        return result
+
+    def _clear_sessions(self):
+        """Clear sessions from the cache only. A session that is still in the database keeps working."""
+        password = urlparse(self.bench.config.get("redis_cache")).password
+        password_arg = f"-a {quote(password)}" if password else ""
+        key = quote(f"{self.database}|session")
+        # A request puts its session back when it ends, so delete every 10 ms for 10 seconds
+        command = f"redis-cli -r 1000 -i 0.01 -p 13000 {password_arg} DEL {key}"
+        output = self.bench.docker_execute(command)["output"]
+        # redis-cli exits with 0 on errors too. The reply to DEL is the number of deleted keys.
+        if not output.strip().split("\n")[-1].isdigit():
+            raise Exception("Could not clear the sessions from the cache")
 
     @step("Clear Website Cache")
     def clear_website_cache(self):
