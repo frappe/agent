@@ -228,7 +228,8 @@ def check_installed_pyspy(server_dir: str) -> bool:
 
 def get_supervisor_processes_status() -> dict[str, str | dict[str, str]]:
     try:
-        output = subprocess.check_output("sudo supervisorctl status all", shell=True)
+        # Exits with 3 when any process is stopped, but still lists all of them
+        output = subprocess.run("sudo supervisorctl status all", shell=True, stdout=subprocess.PIPE).stdout
         lines = output.decode("utf-8").strip().split("\n")
 
         flat_status = {}
