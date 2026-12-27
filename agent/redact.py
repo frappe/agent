@@ -17,6 +17,8 @@ LIST_PASSWORD_FLAG_PATTERN = re.compile(
 )
 # `mariadb -u user -pvalue`
 MYSQL_PASSWORD_PATTERN = re.compile(rf"(\b(?:mysql|mariadb)[\w-]*\b[^\n]*?\s-p)(?=[^\s-]){VALUE}")
+# `redis-cli -p 13000 -a value`
+REDIS_PASSWORD_PATTERN = re.compile(rf"(\bredis-cli\b[^\n|&;]*?\s-a\s+){VALUE}")
 
 
 def redact_text(text: str) -> str:
@@ -26,6 +28,7 @@ def redact_text(text: str) -> str:
         LIST_PASSWORD_FLAG_PATTERN,
         ADMIN_PASSWORD_PATTERN,
         MYSQL_PASSWORD_PATTERN,
+        REDIS_PASSWORD_PATTERN,
     ):
         text = pattern.sub(rf"\g<1>{REDACTED}", text)
     return text
