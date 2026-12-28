@@ -94,7 +94,7 @@ server {
 
 	root {{ sites_directory }};
 
-	location /assets {
+	location /assets/ {
 		try_files $uri =404;
 		add_header Cache-Control "max-age=31536000, immutable";
 		{% if cors_origins %}
@@ -270,7 +270,7 @@ server {
 	add_header X-Content-Type-Options nosniff;
 	add_header X-XSS-Protection "1; mode=block";
 
-	location /assets {
+	location /assets/ {
 		try_files $uri =404;
 		add_header Cache-Control "max-age=31536000, immutable";
 		{% if cors_origins %}
