@@ -546,7 +546,7 @@ class TestSite(unittest.TestCase):
 
         self.assertRegex(
             rendered,
-            r"location /assets \{\s+try_files \$uri =404;\s+"
+            r"location /assets/ \{\s+try_files \$uri =404;\s+"
             r"add_header Cache-Control \"max-age=31536000, immutable\";\s+"
             r"add_header Access-Control-Allow-Origin \$cors_origin_test_bench always;\s+"
             r"add_header Access-Control-Allow-Methods \$cors_methods_test_bench always;\s+"
@@ -582,7 +582,7 @@ class TestSite(unittest.TestCase):
         )
         self.assertRegex(
             rendered,
-            r"location /assets \{\s+try_files \$uri =404;\s+"
+            r"location /assets/ \{\s+try_files \$uri =404;\s+"
             r"add_header Cache-Control \"max-age=31536000, immutable\";\s+"
             r"add_header Access-Control-Allow-Origin \$cors_origin_test_bench always;\s+"
             r"add_header Access-Control-Allow-Methods \$cors_methods_test_bench always;\s+"
